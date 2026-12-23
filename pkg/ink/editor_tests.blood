@@ -1,0 +1,214 @@
+namespace ink.editor_tests
+
+test "typing inserts at caret and moves it" {
+    let e = ink.Editor.new("")
+    assert e.insert_text("hello")
+    assert e.plain_text() == "hello"
+    assert e.caret == ink.Pos { block: 0, byte: 5 }
+    assert e.anchor == e.caret
+}
+
+test "newlines split blocks and caret lands in the new block" {
+    let e = ink.Editor.new("ab")
+    e.set_caret(ink.Pos { block: 0, byte: 1 }, false)
+    assert e.insert_text("X\nY")
+    assert e.plain_text() == "aX\nYb"
+    assert e.doc.blocks.len() == 2
+    assert e.caret == ink.Pos { block: 1, byte: 1 }
+}
+
+test "undo and redo restore text and selection" {
+    let e = ink.Editor.new("base")
+    e.set_caret(ink.Pos { block: 0, byte: 4 }, false)
+    assert e.insert_text(" more")
+    assert e.can_undo() && !e.can_redo()
+    assert e.plain_text() == "base more"
+    assert e.undo()
+    assert e.plain_text() == "base"
+    assert e.caret == ink.Pos { block: 0, byte: 4 }
+    assert e.can_redo()
+    assert e.redo()
+    assert e.plain_text() == "base more"
+    assert !e.can_redo()
+}
+
+test "new edit clears redo history" {
+    let e = ink.Editor.new("a")
+    e.set_caret(ink.Pos { block: 0, byte: 1 }, false)
+    e.insert_text("b")
+    e.undo()
+    e.insert_text("c")
+    assert e.plain_text() == "ac"
+    assert !e.can_redo()
+    assert !e.undo() || e.plain_text() == "a"
+}
+
+test "undo history respects its limit" {
+    let e = ink.Editor.new("")
+    e.history_limit = 2
+    e.insert_text("a")
+    e.insert_text("b")
+    e.insert_text("c")
+    assert e.undo_stack.len() == 2
+    assert e.undo() && e.plain_text() == "ab"
+    assert e.undo() && e.plain_text() == "a"
+    assert !e.undo()
+}
+
+test "pending marks apply to the next insertion only" {
+    let e = ink.Editor.new("ab")
+    e.set_caret(ink.Pos { block: 0, byte: 2 }, false)
+    assert e.toggle_mark(.Bold)
+    assert e.active_marks().bold
+    assert e.insert_text("c")
+    assert e.plain_text() == "abc"
+    let runs = e.doc.blocks[0].runs
+    assert runs[0].text == "ab" && !runs[0].marks.bold
+    assert runs[1].text == "c" && runs[1].marks.bold
+    assert !e.has_pending
+    assert e.active_marks().bold
+}
+
+test "typing after a bold run inherits bold" {
+    let e = ink.Editor.new("ab")
+    e.set_caret(ink.Pos { block: 0, byte: 1 }, false)
+    e.toggle_mark(.Bold)
+    e.insert_text("X")
+    e.set_caret(ink.Pos { block: 0, byte: 2 }, false)
+    e.insert_text("Y")
+    let runs = e.doc.blocks[0].runs
+    assert e.plain_text() == "aXYb"
+    assert runs.len() == 3
+    assert runs[0].text == "a" && !runs[0].marks.bold
+    assert runs[1].text == "XY" && runs[1].marks.bold
+    assert runs[2].text == "b" && !runs[2].marks.bold
+}
+
+test "toggle mark on a selection applies and removes" {
+    let e = ink.Editor.new("hello world")
+    e.set_selection(ink.Pos { block: 0, byte: 0 }, ink.Pos { block: 0, byte: 5 })
+    assert e.toggle_mark(.Italic)
+    assert e.active_marks().italic
+    assert e.toggle_mark(.Italic)
+    assert !e.active_marks().italic
+    assert e.plain_text() == "hello world"
+}
+
+test "toolbar marks follow the selection" {
+    let e = ink.Editor.new("ab")
+    e.set_selection(ink.Pos { block: 0, byte: 0 }, ink.Pos { block: 0, byte: 1 })
+    e.toggle_mark(.Underline)
+    e.set_caret(ink.Pos { block: 0, byte: 1 }, false)
+    assert e.active_marks().underline
+    e.set_caret(ink.Pos { block: 0, byte: 2 }, false)
+    assert !e.active_marks().underline
+}
+
+test "backspace deletes selection or merges into previous block" {
+    let e = ink.Editor.new("ab\ncd")
+    e.set_caret(ink.Pos { block: 1, byte: 0 }, false)
+    assert e.backspace()
+    assert e.plain_text() == "abcd"
+    assert e.doc.blocks.len() == 1
+    assert e.caret == ink.Pos { block: 0, byte: 2 }
+    e.set_selection(ink.Pos { block: 0, byte: 1 }, ink.Pos { block: 0, byte: 3 })
+    assert e.backspace()
+    assert e.plain_text() == "ad"
+    assert e.caret == ink.Pos { block: 0, byte: 1 }
+}
+
+test "delete forward removes the next scalar" {
+    let e = ink.Editor.new("aé")
+    e.set_caret(ink.Pos { block: 0, byte: 1 }, false)
+    assert e.delete_forward()
+    assert e.plain_text() == "a"
+    assert !e.delete_forward()
+}
+
+test "cut selection returns text and removes it" {
+    let e = ink.Editor.new("hello world")
+    e.set_selection(ink.Pos { block: 0, byte: 6 }, ink.Pos { block: 0, byte: 11 })
+    let got = e.cut_selection()
+    assert got == "world"
+    assert e.plain_text() == "hello "
+    assert e.caret == ink.Pos { block: 0, byte: 6 }
+}
+
+test "motions move by scalar, word and block" {
+    let e = ink.Editor.new("ab cd\nef")
+    e.set_caret(ink.Pos { block: 0, byte: 5 }, false)
+    e.move_caret(.Right, false)
+    assert e.caret == ink.Pos { block: 1, byte: 0 }
+    e.move_caret(.WordLeft, false)
+    assert e.caret == ink.Pos { block: 0, byte: 3 }
+    e.move_caret(.WordLeft, false)
+    assert e.caret == ink.Pos { block: 0, byte: 0 }
+    e.move_caret(.WordLeft, false)
+    assert e.caret == ink.Pos { block: 0, byte: 0 }
+    e.move_caret(.DocEnd, false)
+    assert e.caret == ink.Pos { block: 1, byte: 2 }
+    e.move_caret(.Up, false)
+    assert e.caret == ink.Pos { block: 0, byte: 2 }
+    e.move_caret(.End, false)
+    assert e.caret == ink.Pos { block: 0, byte: 5 }
+    e.move_caret(.Home, false)
+    assert e.caret == ink.Pos { block: 0, byte: 0 }
+}
+
+test "shift extension keeps anchor" {
+    let e = ink.Editor.new("abcd")
+    e.set_caret(ink.Pos { block: 0, byte: 1 }, false)
+    e.move_caret(.Right, true)
+    e.move_caret(.Right, true)
+    assert e.has_selection()
+    assert e.selected_text() == "bc"
+    e.move_caret(.Left, false)
+    assert !e.has_selection()
+    assert e.caret == ink.Pos { block: 0, byte: 2 }
+}
+
+test "select all spans the whole document" {
+    let e = ink.Editor.new("ab\ncd")
+    e.select_all()
+    assert e.selected_text() == "ab\ncd"
+    assert e.anchor == ink.Pos { block: 0, byte: 0 }
+    assert e.caret == ink.Pos { block: 1, byte: 2 }
+}
+
+test "block kinds toggle to paragraph" {
+    let e = ink.Editor.new("title")
+    assert e.toggle_block_kind(.Heading { level: 1 })
+    assert e.doc.blocks[0].kind == .Heading { level: 1 }
+    assert e.toggle_block_kind(.Heading { level: 1 })
+    assert e.doc.blocks[0].kind == .Paragraph
+}
+
+test "multi line paste replaces selection" {
+    let e = ink.Editor.new("one two")
+    e.set_selection(ink.Pos { block: 0, byte: 4 }, ink.Pos { block: 0, byte: 7 })
+    e.insert_text("a\nb")
+    assert e.plain_text() == "one a\nb"
+    assert e.caret == ink.Pos { block: 1, byte: 1 }
+}
+
+test "preedit is stored and cleared by editing" {
+    let e = ink.Editor.new("")
+    e.set_preedit("ni")
+    assert e.preedit == "ni"
+    e.insert_text("你")
+    assert e.preedit == ""
+    assert e.plain_text() == "你"
+}
+
+test "utf8 insert keeps caret on boundary" {
+    let e = ink.Editor.new("")
+    assert e.insert_text("你好")
+    assert e.caret.byte == 6
+    e.insert_text("!")
+    assert e.plain_text() == "你好!"
+    e.backspace()
+    assert e.plain_text() == "你好"
+    e.backspace()
+    assert e.plain_text() == "你"
+    assert e.caret == ink.Pos { block: 0, byte: 3 }
+}

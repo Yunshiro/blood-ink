@@ -1,0 +1,168 @@
+namespace ink.model_tests
+
+test "marks toggle and intersect" {
+    let m = ink.Marks.none()
+    let b = m.with(.Bold, true)
+    assert b.bold && !b.italic
+    assert b.has(.Bold) && !b.has(.Italic)
+    let bi = b.with(.Italic, true)
+    assert bi.and(ink.Marks { bold: true }).bold
+    assert !bi.and(ink.Marks { bold: true }).italic
+}
+
+test "from plain text keeps one block per line" {
+    let d = ink.Doc.from_text("one\n\ntwo")
+    assert d.blocks.len() == 3
+    assert d.block_text(0) == "one"
+    assert d.block_text(1) == ""
+    assert d.block_text(2) == "two"
+    assert d.to_text() == "one\n\ntwo"
+}
+
+test "empty text still has one paragraph" {
+    let d = ink.Doc.from_text("")
+    assert d.blocks.len() == 1
+    assert d.to_text() == ""
+}
+
+test "insert in the middle of a run" {
+    let d = ink.Doc.from_text("hello world")
+    let marks = ink.Marks { bold: true }
+    d.insert_at(ink.Pos { block: 0, byte: 5 }, ",", marks)
+    assert d.to_text() == "hello, world"
+    let runs = d.blocks[0].runs
+    assert runs.len() == 3
+    assert runs[0].text == "hello"
+    assert runs[1].text == "," && runs[1].marks.bold
+    assert runs[2].text == " world" && !runs[2].marks.bold
+}
+
+test "marks inherit from the run to the left" {
+    let d = ink.Doc.from_text("ab")
+    d.set_mark_range(ink.Selection {
+        anchor: ink.Pos { block: 0, byte: 0 }
+        caret: ink.Pos { block: 0, byte: 1 }
+    }, .Bold, true)
+    assert d.blocks[0].marks_at(1).bold
+    assert d.marks_at(ink.Pos { block: 0, byte: 1 }).bold
+    assert d.marks_at(ink.Pos { block: 0, byte: 0 }).bold
+}
+
+test "set mark splits runs at both ends" {
+    let d = ink.Doc.from_text("a quick brown fox")
+    d.set_mark_range(ink.Selection {
+        anchor: ink.Pos { block: 0, byte: 2 }
+        caret: ink.Pos { block: 0, byte: 7 }
+    }, .Italic, true)
+    assert d.to_text() == "a quick brown fox"
+    let runs = d.blocks[0].runs
+    assert runs.len() == 3
+    assert runs[0].text == "a " && !runs[0].marks.italic
+    assert runs[1].text == "quick" && runs[1].marks.italic
+    assert runs[2].text == " brown fox" && !runs[2].marks.italic
+}
+
+test "range_has_mark covers whole selection only" {
+    let d = ink.Doc.from_text("abcd")
+    d.set_mark_range(ink.Selection {
+        anchor: ink.Pos { block: 0, byte: 0 }
+        caret: ink.Pos { block: 0, byte: 2 }
+    }, .Strike, true)
+    let inside = ink.Selection {
+        anchor: ink.Pos { block: 0, byte: 0 }
+        caret: ink.Pos { block: 0, byte: 2 }
+    }
+    let over = ink.Selection {
+        anchor: ink.Pos { block: 0, byte: 0 }
+        caret: ink.Pos { block: 0, byte: 3 }
+    }
+    assert d.range_has_mark(inside, .Strike)
+    assert !d.range_has_mark(over, .Strike)
+}
+
+test "delete across blocks merges the tail into the first block" {
+    let d = ink.Doc.from_text("first\nsecond\nthird")
+    d.delete_range(ink.Pos { block: 0, byte: 2 }, ink.Pos { block: 2, byte: 2 })
+    assert d.blocks.len() == 1
+    assert d.to_text() == "fiird"
+}
+
+test "delete inside one block preserves surrounding runs" {
+    let d = ink.Doc.from_text("abcdef")
+    d.set_mark_range(ink.Selection {
+        anchor: ink.Pos { block: 0, byte: 0 }
+        caret: ink.Pos { block: 0, byte: 6 }
+    }, .Bold, true)
+    d.set_mark_range(ink.Selection {
+        anchor: ink.Pos { block: 0, byte: 0 }
+        caret: ink.Pos { block: 0, byte: 2 }
+    }, .Bold, false)
+    d.delete_range(ink.Pos { block: 0, byte: 1 }, ink.Pos { block: 0, byte: 4 })
+    assert d.to_text() == "aef"
+    assert !d.blocks[0].runs[0].marks.bold
+    assert d.blocks[0].runs[1].marks.bold
+}
+
+test "split block keeps list kinds and turns headings into paragraphs" {
+    let d = ink.Doc.new()
+    d.blocks[0] = ink.Block.with_text(.Heading { level: 2 }, "Title")
+    d.split_block(ink.Pos { block: 0, byte: 2 })
+    assert d.blocks.len() == 2
+    assert d.blocks[0].kind == .Heading { level: 2 }
+    assert d.blocks[1].kind == .Paragraph
+    assert d.block_text(0) == "Ti"
+    assert d.block_text(1) == "tle"
+
+    let l = ink.Doc.new()
+    l.blocks[0] = ink.Block.with_text(.Bullet, "item")
+    let p = l.split_block(ink.Pos { block: 0, byte: 4 })
+    assert p == ink.Pos { block: 1, byte: 0 }
+    assert l.blocks[1].kind == .Bullet
+}
+
+test "set block kind skips a trailing zero-byte block" {
+    let d = ink.Doc.from_text("aa\nbb")
+    let sel = ink.Selection {
+        anchor: ink.Pos { block: 0, byte: 1 }
+        caret: ink.Pos { block: 1, byte: 0 }
+    }
+    d.set_block_kind(sel, .Quote)
+    assert d.blocks[0].kind == .Quote
+    assert d.blocks[1].kind == .Paragraph
+}
+
+test "boundaries cross blocks and respect utf8" {
+    let d = ink.Doc.from_text("aé\nz")
+    let p0 = ink.Pos { block: 0, byte: 0 }
+    let p1 = d.next_boundary(p0)
+    assert p1 == ink.Pos { block: 0, byte: 1 }
+    let p2 = d.next_boundary(p1)
+    assert p2 == ink.Pos { block: 0, byte: 3 }
+    let p3 = d.next_boundary(p2)
+    assert p3 == ink.Pos { block: 1, byte: 0 }
+    assert d.prev_boundary(p3) == p2
+    assert d.prev_boundary(p1) == p0
+}
+
+test "clamp snaps to char boundary" {
+    let d = ink.Doc.from_text("é")
+    let c = d.clamp_pos(ink.Pos { block: 0, byte: 1 })
+    assert c == ink.Pos { block: 0, byte: 0 }
+    let c2 = d.clamp_pos(ink.Pos { block: 99, byte: 99 })
+    assert c2 == ink.Pos { block: 0, byte: 2 }
+}
+
+test "range text spans blocks" {
+    let d = ink.Doc.from_text("abcd\nefgh")
+    let t = d.range_text(ink.Selection {
+        anchor: ink.Pos { block: 0, byte: 2 }
+        caret: ink.Pos { block: 1, byte: 2 }
+    })
+    assert t == "cd\nef"
+}
+
+test "doc clone is independent" {
+    let d1 = ink.Doc.from_text("same")
+    let d2 = d1.clone()
+    assert d2.to_text() == "same"
+}

@@ -1,0 +1,326 @@
+namespace ink.markdown
+
+// Markdown <-> `ink.Doc` adapter. Supported blocks: paragraphs, ATX headings
+// (`#`..`######`), block quotes, bullet and numbered lists, and fenced code blocks.
+// Supported inline marks: `**bold**`, `*italic*`, `***bold italic***`, `~~strike~~`,
+// backtick code and backslash escapes. Underline has no Markdown spelling and is dropped
+// when serializing.
+
+priv fn find_from_opt(s: str, needle: str, from: u64) -> Option<u64> {
+    try { Option.Some(s.find_from(needle, from)?) } catch { std.NotFound {} => .None }
+}
+
+priv fn parse_inline_into(text: str, base: ink.Marks, mut out: Vec<ink.Run>) {
+    let buf: str = ""
+    let i: u64 = 0
+    let len = text.len()
+    while i < len {
+        let c = text.byte(i)
+        if c == '\\' && i + 1u64 < len {
+            let k = i + 2u64
+            while k < len && !text.is_char_boundary(k) { k += 1u64 }
+            buf.push(text[i + 1u64..k])
+            i = k
+            continue
+        }
+        if c == '`' {
+            if find_from_opt(text, "`", i + 1u64) is .Some(close) {
+                if close > i + 1u64 {
+                    if !buf.is_empty() {
+                        out.push(ink.Run { text: buf.clone(), marks: base })
+                        buf = ""
+                    }
+                    out.push(ink.Run { text: text[i + 1u64..close].clone(), marks: base.with(.Code, true) })
+                    i = close + 1u64
+                    continue
+                }
+            }
+        }
+        if c == '~' && i + 1u64 < len && text.byte(i + 1u64) == '~' {
+            if find_from_opt(text, "~~", i + 2u64) is .Some(close) {
+                if close > i + 2u64 {
+                    if !buf.is_empty() {
+                        out.push(ink.Run { text: buf.clone(), marks: base })
+                        buf = ""
+                    }
+                    parse_inline_into(text[i + 2u64..close], base.with(.Strike, true), mut out)
+                    i = close + 2u64
+                    continue
+                }
+            }
+        }
+        if c == '*' && i + 2u64 < len && text.byte(i + 1u64) == '*' && text.byte(i + 2u64) == '*' {
+            if find_from_opt(text, "***", i + 3u64) is .Some(close) {
+                if close > i + 3u64 {
+                    if !buf.is_empty() {
+                        out.push(ink.Run { text: buf.clone(), marks: base })
+                        buf = ""
+                    }
+                    let both = base.with(.Bold, true).with(.Italic, true)
+                    parse_inline_into(text[i + 3u64..close], both, mut out)
+                    i = close + 3u64
+                    continue
+                }
+            }
+        }
+        if c == '*' && i + 1u64 < len && text.byte(i + 1u64) == '*' {
+            if find_from_opt(text, "**", i + 2u64) is .Some(close) {
+                if close > i + 2u64 {
+                    if !buf.is_empty() {
+                        out.push(ink.Run { text: buf.clone(), marks: base })
+                        buf = ""
+                    }
+                    parse_inline_into(text[i + 2u64..close], base.with(.Bold, true), mut out)
+                    i = close + 2u64
+                    continue
+                }
+            }
+        }
+        if c == '_' && i + 1u64 < len && text.byte(i + 1u64) == '_' {
+            if find_from_opt(text, "__", i + 2u64) is .Some(close) {
+                if close > i + 2u64 {
+                    if !buf.is_empty() {
+                        out.push(ink.Run { text: buf.clone(), marks: base })
+                        buf = ""
+                    }
+                    parse_inline_into(text[i + 2u64..close], base.with(.Bold, true), mut out)
+                    i = close + 2u64
+                    continue
+                }
+            }
+        }
+        if c == '*' {
+            if find_from_opt(text, "*", i + 1u64) is .Some(close) {
+                if close > i + 1u64 {
+                    if !buf.is_empty() {
+                        out.push(ink.Run { text: buf.clone(), marks: base })
+                        buf = ""
+                    }
+                    parse_inline_into(text[i + 1u64..close], base.with(.Italic, true), mut out)
+                    i = close + 1u64
+                    continue
+                }
+            }
+        }
+        if c == '_' {
+            if find_from_opt(text, "_", i + 1u64) is .Some(close) {
+                if close > i + 1u64 {
+                    if !buf.is_empty() {
+                        out.push(ink.Run { text: buf.clone(), marks: base })
+                        buf = ""
+                    }
+                    parse_inline_into(text[i + 1u64..close], base.with(.Italic, true), mut out)
+                    i = close + 1u64
+                    continue
+                }
+            }
+        }
+        buf.push(text[i..i + 1u64])
+        i += 1u64
+    }
+    if !buf.is_empty() {
+        out.push(ink.Run { text: buf.clone(), marks: base })
+    }
+}
+
+/// Parse inline Markdown with no active marks.
+pub fn parse_inline(text: str) -> Vec<ink.Run> {
+    let out: Vec<ink.Run> = []
+    parse_inline_into(text, ink.Marks.none(), mut out)
+    out
+}
+
+priv fn escape_text(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let len = text.len()
+    while i < len {
+        let j = i + 1u64
+        while j < len && !text.is_char_boundary(j) { j += 1u64 }
+        let c = text.byte(i)
+        if c == '\\' || c == '*' || c == '_' || c == '`' || c == '~' {
+            out.push("\\")
+        }
+        out.push(text[i..j])
+        i = j
+    }
+    out
+}
+
+/// Serialize inline runs with Markdown markers (escaping literal markers in text).
+pub fn serialize_inline(runs: Vec<ink.Run>) -> str {
+    let out: str = ""
+    for r in runs {
+        if r.text.is_empty() { continue }
+        if r.marks.code {
+            out.push("`")
+            out.push(r.text)
+            out.push("`")
+            continue
+        }
+        if r.marks.bold { out.push("**") }
+        if r.marks.italic { out.push("*") }
+        if r.marks.strike { out.push("~~") }
+        out.push(escape_text(r.text))
+        if r.marks.strike { out.push("~~") }
+        if r.marks.italic { out.push("*") }
+        if r.marks.bold { out.push("**") }
+    }
+    out
+}
+
+priv fn heading_level(s: str) -> u8 {
+    let n: u64 = 0
+    while n < s.len() && n < 6u64 && s.byte(n) == '#' { n += 1u64 }
+    if n == 0u64 { return 0u8 }
+    if n < s.len() {
+        let c = s.byte(n)
+        if c != ' ' && c != '\t' { return 0u8 }
+    }
+    n.to_u8()
+}
+
+priv fn is_bullet(s: str) -> bool {
+    if s.len() < 2u64 { return false }
+    let c = s.byte(0)
+    let sp = s.byte(1)
+    (c == '-' || c == '*' || c == '+') && (sp == ' ' || sp == '\t')
+}
+
+priv fn numbered_prefix_len(s: str) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) >= '0' && s.byte(n) <= '9' { n += 1u64 }
+    if n == 0u64 || n >= s.len() { return 0u64 }
+    let c = s.byte(n)
+    if c != '.' && c != ')' { return 0u64 }
+    if n + 1u64 < s.len() {
+        let sp = s.byte(n + 1u64)
+        if sp == ' ' || sp == '\t' { return n + 2u64 }
+    }
+    0u64
+}
+
+/// Parse Markdown into a structured document.
+pub fn parse(content: str) -> ink.Doc {
+    let normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    let lines = normalized.split("\n")
+    let blocks: Vec<ink.Block> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with("```") {
+            i += 1u64
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                blocks.push(ink.Block.with_text(.Code, lines[i].clone()))
+                i += 1u64
+            }
+            if i < lines.len() { i += 1u64 }
+            continue
+        }
+        if trimmed.is_empty() {
+            i += 1u64
+            continue
+        }
+        let level = heading_level(trimmed)
+        if level > 0u8 {
+            let rest = trimmed[level.to_u64()..].trim()
+            blocks.push(ink.Block {
+                kind: .Heading { level }
+                runs: parse_inline(rest)
+            })
+            i += 1u64
+            continue
+        }
+        if trimmed.starts_with(">") {
+            let rest = trimmed[1u64..].trim()
+            blocks.push(ink.Block { kind: .Quote, runs: parse_inline(rest) })
+            i += 1u64
+            continue
+        }
+        if is_bullet(trimmed) {
+            let rest = trimmed[2u64..].trim()
+            blocks.push(ink.Block { kind: .Bullet, runs: parse_inline(rest) })
+            i += 1u64
+            continue
+        }
+        let np = numbered_prefix_len(trimmed)
+        if np > 0u64 {
+            let rest = trimmed[np..].trim()
+            blocks.push(ink.Block { kind: .Numbered, runs: parse_inline(rest) })
+            i += 1u64
+            continue
+        }
+        blocks.push(ink.Block { kind: .Paragraph, runs: parse_inline(trimmed) })
+        i += 1u64
+    }
+    if blocks.is_empty() {
+        blocks.push(ink.Block.new(.Paragraph))
+    }
+    ink.Doc { blocks }
+}
+
+/// Serialize a structured document as Markdown.
+pub fn serialize(doc: ink.Doc) -> str {
+    let out: str = ""
+    let numbered: u64 = 0
+    let i: u64 = 0
+    let n = doc.blocks.len()
+    while i < n {
+        let b = doc.blocks[i]
+        if b.kind is .Code {
+            out.push("```\n")
+            while i < n && doc.blocks[i].kind is .Code {
+                out.push(doc.blocks[i].text())
+                out.push("\n")
+                i += 1u64
+            }
+            out.push("```\n")
+            numbered = 0
+            continue
+        }
+        match b.kind {
+            .Heading { level } => {
+                let lv: u8 = if level < 1u8 { 1u8 } else if level > 6u8 { 6u8 } else { level }
+                for _ in 0..lv.to_u64() { out.push("#") }
+                out.push(" ")
+                out.push(serialize_inline(b.runs))
+                out.push("\n\n")
+                numbered = 0
+            }
+            .Quote => {
+                out.push("> ")
+                out.push(serialize_inline(b.runs))
+                out.push("\n\n")
+                numbered = 0
+            }
+            .Bullet => {
+                out.push("- ")
+                out.push(serialize_inline(b.runs))
+                out.push("\n")
+                numbered = 0
+            }
+            .Numbered => {
+                numbered += 1u64
+                out.push_u64(numbered)
+                out.push(". ")
+                out.push(serialize_inline(b.runs))
+                out.push("\n")
+            }
+            .Paragraph => {
+                let text = serialize_inline(b.runs)
+                if !text.is_empty() {
+                    out.push(text)
+                    out.push("\n\n")
+                }
+                numbered = 0
+            }
+            .Code => {}
+        }
+        i += 1u64
+    }
+    // Trim trailing newlines so the result is stable for round trips.
+    let end = out.len()
+    while end > 0u64 && out.byte(end - 1u64) == '\n' { end -= 1u64 }
+    if end == out.len() { return out }
+    out[0..end].clone()
+}

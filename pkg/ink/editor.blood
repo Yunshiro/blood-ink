@@ -1,0 +1,366 @@
+namespace ink
+
+/// Caret motions understood by `Editor.move`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Motion {
+    Left
+    Right
+    WordLeft
+    WordRight
+    Up
+    Down
+    Home
+    End
+    DocStart
+    DocEnd
+}
+
+priv struct Snapshot {
+    doc: Doc
+    anchor: Pos
+    caret: Pos
+}
+
+/// Mutable editing session: document, selection, undo/redo history and IME preedit.
+pub struct Editor {
+    pub doc: Doc
+    pub anchor: Pos
+    pub caret: Pos
+    pub rev: u64
+    pub pending: Marks
+    pub has_pending: bool
+    pub undo_stack: Vec<Snapshot>
+    pub redo_stack: Vec<Snapshot>
+    pub history_limit: u64
+    pub preedit: str
+}
+
+pub fn Editor.new(text: str) -> Editor {
+    Editor.new_doc(Doc.from_text(text))
+}
+
+pub fn Editor.new_doc(doc: Doc) -> Editor {
+    Editor {
+        doc: doc.clone()
+        anchor: Pos { block: 0, byte: 0 }
+        caret: Pos { block: 0, byte: 0 }
+        rev: 0
+        pending: Marks.none()
+        has_pending: false
+        undo_stack: []
+        redo_stack: []
+        history_limit: 128
+        preedit: ""
+    }
+}
+
+pub fn Editor.selection(e: Editor) -> Selection {
+    Selection { anchor: e.anchor, caret: e.caret }
+}
+
+pub fn Editor.has_selection(e: Editor) -> bool {
+    e.anchor != e.caret
+}
+
+pub fn Editor.selected_text(e: Editor) -> str {
+    if e.anchor == e.caret { return "" }
+    e.doc.range_text(e.selection())
+}
+
+pub fn Editor.plain_text(e: Editor) -> str {
+    e.doc.to_text()
+}
+
+pub fn Editor.can_undo(e: Editor) -> bool {
+    !e.undo_stack.is_empty()
+}
+
+pub fn Editor.can_redo(e: Editor) -> bool {
+    !e.redo_stack.is_empty()
+}
+
+/// Marks shown as active in a toolbar: pending typing marks, or the marks
+/// shared by the selection (marks at the caret when empty).
+pub fn Editor.active_marks(e: Editor) -> Marks {
+    if e.has_pending { return e.pending }
+    e.doc.common_marks(e.selection())
+}
+
+priv fn Editor.snapshot_of(e: Editor) -> Snapshot {
+    Snapshot { doc: e.doc.clone(), anchor: e.anchor, caret: e.caret }
+}
+
+priv fn Editor.push_undo(mut e: Editor) {
+    if e.history_limit == 0 { return }
+    if e.undo_stack.len() >= e.history_limit {
+        let kept: Vec<Snapshot> = Vec.with_capacity(e.history_limit)
+        for i in 1..e.undo_stack.len() {
+            kept.push(Snapshot { doc: e.undo_stack[i].doc.clone(), anchor: e.undo_stack[i].anchor, caret: e.undo_stack[i].caret })
+        }
+        e.undo_stack = kept
+    }
+    e.undo_stack.push(e.snapshot_of())
+    e.redo_stack.clear()
+}
+
+priv fn Editor.after_change(mut e: Editor) {
+    e.rev += 1
+    e.pending = Marks.none()
+    e.has_pending = false
+    e.preedit = ""
+    let c = e.doc.clamp_selection(Selection { anchor: e.anchor, caret: e.caret })
+    e.anchor = c.anchor
+    e.caret = c.caret
+}
+
+/// Set the caret from a pointer or programmatic jump; `extend` keeps the anchor.
+pub fn Editor.set_caret(mut e: Editor, pos: Pos, extend: bool) {
+    let p = e.doc.clamp_pos(pos)
+    if extend {
+        e.caret = p
+    } else {
+        e.anchor = p
+        e.caret = p
+    }
+    e.pending = Marks.none()
+    e.has_pending = false
+    e.preedit = ""
+}
+
+pub fn Editor.set_selection(mut e: Editor, anchor: Pos, caret: Pos) {
+    e.anchor = e.doc.clamp_pos(anchor)
+    e.caret = e.doc.clamp_pos(caret)
+    e.pending = Marks.none()
+    e.has_pending = false
+    e.preedit = ""
+}
+
+pub fn Editor.select_all(mut e: Editor) {
+    let last = if e.doc.blocks.is_empty() { 0 } else { e.doc.blocks.len() - 1 }
+    e.anchor = Pos { block: 0, byte: 0 }
+    e.caret = Pos { block: last, byte: e.doc.block_len(last) }
+    e.has_pending = false
+    e.preedit = ""
+}
+
+pub fn Editor.set_preedit(mut e: Editor, text: str) {
+    e.preedit = text.clone()
+}
+
+pub fn Editor.clear_preedit(mut e: Editor) {
+    e.preedit = ""
+}
+
+priv fn Editor.delete_selection_raw(mut e: Editor) -> bool {
+    if e.anchor == e.caret { return false }
+    let s = e.selection()
+    let start = s.start()
+    e.doc.delete_range(e.anchor, e.caret)
+    e.anchor = start
+    e.caret = start
+    true
+}
+
+/// Delete the selection (undoable). Returns false when nothing is selected.
+pub fn Editor.delete_selection(mut e: Editor) -> bool {
+    if e.anchor == e.caret { return false }
+    e.push_undo()
+    let _ = e.delete_selection_raw()
+    e.after_change()
+    true
+}
+
+/// Copy the selected plain text and delete it (undoable).
+pub fn Editor.cut_selection(mut e: Editor) -> str {
+    let text = e.selected_text()
+    if !text.is_empty() {
+        let _ = e.delete_selection()
+    }
+    text
+}
+
+/// Insert UTF-8 text at the caret, replacing any selection. Newlines split blocks.
+pub fn Editor.insert_text(mut e: Editor, text: str) -> bool {
+    if text.is_empty() { return false }
+    let insert_marks = if e.has_pending {
+        e.pending
+    } else if e.anchor == e.caret {
+        e.doc.marks_at(e.caret)
+    } else {
+        e.doc.marks_at(e.selection().start())
+    }
+    e.push_undo()
+    let _ = e.delete_selection_raw()
+    let norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    let lines = norm.split("\n")
+    for i in 0..lines.len() {
+        if i > 0 {
+            e.caret = e.doc.split_block(e.caret)
+            e.anchor = e.caret
+        }
+        let line = lines[i]
+        if !line.is_empty() {
+            e.doc.insert_at(e.caret, line, insert_marks)
+            e.caret = Pos { block: e.caret.block, byte: e.caret.byte + line.len() }
+            e.anchor = e.caret
+        }
+    }
+    e.after_change()
+    true
+}
+
+/// Delete one UTF-8 scalar before the caret, or the selection.
+pub fn Editor.backspace(mut e: Editor) -> bool {
+    if e.anchor != e.caret {
+        return e.delete_selection()
+    }
+    let prev = e.doc.prev_boundary(e.caret)
+    if prev == e.caret { return false }
+    e.push_undo()
+    e.doc.delete_range(prev, e.caret)
+    e.anchor = prev
+    e.caret = prev
+    e.after_change()
+    true
+}
+
+/// Delete one UTF-8 scalar after the caret, or the selection.
+pub fn Editor.delete_forward(mut e: Editor) -> bool {
+    if e.anchor != e.caret {
+        return e.delete_selection()
+    }
+    let next = e.doc.next_boundary(e.caret)
+    if next == e.caret { return false }
+    e.push_undo()
+    e.doc.delete_range(e.caret, next)
+    e.after_change()
+    true
+}
+
+/// Toggle an inline mark on the selection, or on the pending typing marks when empty.
+pub fn Editor.toggle_mark(mut e: Editor, mark: Mark) -> bool {
+    if e.anchor == e.caret {
+        let active = if e.has_pending { e.pending } else { e.doc.marks_at(e.caret) }
+        e.pending = active.with(mark, !active.has(mark))
+        e.has_pending = true
+        return true
+    }
+    e.push_undo()
+    let on = !e.doc.range_has_mark(e.selection(), mark)
+    e.doc.set_mark_range(e.selection(), mark, on)
+    e.after_change()
+    true
+}
+
+/// Set the block kind on the selected blocks, or the caret block.
+pub fn Editor.set_block_kind(mut e: Editor, kind: BlockKind) -> bool {
+    e.push_undo()
+    e.doc.set_block_kind(e.selection(), kind)
+    e.after_change()
+    true
+}
+
+/// Set the block kind, or reset to Paragraph when the caret block already has it.
+pub fn Editor.toggle_block_kind(mut e: Editor, kind: BlockKind) -> bool {
+    let ix = e.caret.block
+    if ix < e.doc.blocks.len() && e.doc.blocks[ix].kind == kind {
+        return e.set_block_kind(.Paragraph)
+    }
+    e.set_block_kind(kind)
+}
+
+pub fn Editor.undo(mut e: Editor) -> bool {
+    let prev = try { e.undo_stack.pop()? } catch { std.NotFound {} => return false }
+    e.redo_stack.push(e.snapshot_of())
+    e.doc = prev.doc
+    e.anchor = e.doc.clamp_pos(prev.anchor)
+    e.caret = e.doc.clamp_pos(prev.caret)
+    e.rev += 1
+    e.pending = Marks.none()
+    e.has_pending = false
+    e.preedit = ""
+    true
+}
+
+pub fn Editor.redo(mut e: Editor) -> bool {
+    let next = try { e.redo_stack.pop()? } catch { std.NotFound {} => return false }
+    e.undo_stack.push(e.snapshot_of())
+    e.doc = next.doc
+    e.anchor = e.doc.clamp_pos(next.anchor)
+    e.caret = e.doc.clamp_pos(next.caret)
+    e.rev += 1
+    e.pending = Marks.none()
+    e.has_pending = false
+    e.preedit = ""
+    true
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b >= 0x80
+}
+
+priv fn word_left(d: Doc, p: Pos) -> Pos {
+    let q = d.clamp_pos(p)
+    if q.byte == 0 {
+        if q.block == 0 { return q }
+        let prev = q.block - 1
+        return word_left(d, Pos { block: prev, byte: d.block_len(prev) })
+    }
+    let text = d.blocks[q.block].text()
+    let i = q.byte
+    while i > 0 && !is_word_byte(text.byte(i - 1)) { i -= 1 }
+    while i > 0 && is_word_byte(text.byte(i - 1)) { i -= 1 }
+    Pos { block: q.block, byte: i }
+}
+
+priv fn word_right(d: Doc, p: Pos) -> Pos {
+    let q = d.clamp_pos(p)
+    let text = d.blocks[q.block].text()
+    let len = text.len()
+    if q.byte >= len {
+        if q.block + 1 >= d.blocks.len() { return q }
+        return Pos { block: q.block + 1, byte: 0 }
+    }
+    let i = q.byte
+    if is_word_byte(text.byte(i)) {
+        while i < len && is_word_byte(text.byte(i)) { i += 1 }
+    } else {
+        while i < len && !is_word_byte(text.byte(i)) { i += 1 }
+    }
+    Pos { block: q.block, byte: i }
+}
+
+/// Move the caret by one motion; `extend` keeps the anchor for shift-selection.
+pub fn Editor.move_caret(mut e: Editor, motion: Motion, extend: bool) {
+    let target: Pos = match motion {
+        .Left => e.doc.prev_boundary(e.caret)
+        .Right => e.doc.next_boundary(e.caret)
+        .WordLeft => word_left(e.doc, e.caret)
+        .WordRight => word_right(e.doc, e.caret)
+        .Up => {
+            if e.caret.block == 0 {
+                Pos { block: 0, byte: 0 }
+            } else {
+                let b = e.caret.block - 1
+                Pos { block: b, byte: e.caret.byte }
+            }
+        }
+        .Down => {
+            let last = if e.doc.blocks.is_empty() { 0 } else { e.doc.blocks.len() - 1 }
+            if e.caret.block >= last {
+                let b = e.doc.blocks.len() - 1
+                Pos { block: b, byte: e.doc.block_len(b) }
+            } else {
+                Pos { block: e.caret.block + 1, byte: e.caret.byte }
+            }
+        }
+        .Home => Pos { block: e.caret.block, byte: 0 }
+        .End => Pos { block: e.caret.block, byte: e.doc.block_len(e.caret.block) }
+        .DocStart => Pos { block: 0, byte: 0 }
+        .DocEnd => {
+            let last = if e.doc.blocks.is_empty() { 0 } else { e.doc.blocks.len() - 1 }
+            Pos { block: last, byte: e.doc.block_len(last) }
+        }
+    }
+    e.set_caret(target, extend)
+}

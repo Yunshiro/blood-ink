@@ -1,0 +1,140 @@
+namespace ink.layout_tests
+
+priv fn fixed() -> ui.tokens.FixedMeasurer {
+    ui.tokens.FixedMeasurer.new(640i64, ui.tokens.RichFontMetrics {
+        ascent: 768i64
+        descent: 256i64
+        leading: 0i64
+        cap_height: 576i64
+        x_height: 448i64
+    })
+}
+
+test "single paragraph lays out one line" {
+    let doc = ink.Doc.from_text("hello")
+    let lay = ink.layout_with(doc, 4000i64, ink.LayoutOptions.default(), fixed())
+    assert lay.blocks.len() == 1
+    assert lay.lines.len() == 1
+    assert lay.runs.len() == 1
+    assert lay.lines[0u64].h == 1024i64
+    assert lay.lines[0u64].w == 3200i64
+    assert lay.runs[0u64].w == 3200i64
+    assert lay.height == 1024i64
+}
+
+test "empty document lays out a caret line" {
+    let doc = ink.Doc.new()
+    let lay = ink.layout_with(doc, 4000i64, ink.LayoutOptions.default(), fixed())
+    assert lay.lines.len() == 1
+    assert lay.runs.len() == 0
+    assert lay.lines[0u64].h == 1024i64
+    let cb = ink.caret_box_with(lay, doc, ink.Pos { block: 0, byte: 0 }, fixed())
+    assert cb.x == 0i64 && cb.h == 1024i64
+}
+
+test "empty paragraph between two blocks" {
+    let doc = ink.Doc.from_text("a\n\nb")
+    let lay = ink.layout_with(doc, 4000i64, ink.LayoutOptions.default(), fixed())
+    assert lay.blocks.len() == 3
+    assert lay.lines.len() == 3
+    assert lay.blocks[0u64].top == 0i64
+    assert lay.blocks[1u64].top == 1024i64 + 384i64
+    assert lay.blocks[2u64].top == 1024i64 + 384i64 + 1024i64 + 384i64
+    assert lay.height == lay.blocks[2u64].top + 1024i64
+}
+
+test "long paragraph wraps into multiple lines" {
+    let doc = ink.Doc.from_text("hello world wide web")
+    let lay = ink.layout_with(doc, 4000i64, ink.LayoutOptions.default(), fixed())
+    assert lay.lines.len() >= 3
+    let covered = 0i64
+    for i in 0..lay.lines.len() {
+        covered += lay.lines[i].w
+        assert lay.lines[i].h == 1024i64
+    }
+    assert covered > 0i64
+    let cb = ink.caret_box_with(lay, doc, ink.Pos { block: 0, byte: 21 }, fixed())
+    assert cb.y == lay.lines[lay.lines.len() - 1u64].y
+    assert cb.x >= lay.lines[lay.lines.len() - 1u64].x
+}
+
+test "heading is taller with the scalar measurer" {
+    let doc = ink.Doc.from_text("Title")
+    let lay = ink.layout_doc(doc, 4000i64, ink.LayoutOptions.default())
+    assert lay.blocks[0u64].height == 960i64
+    let e = ink.Editor.new_doc(doc)
+    let _ = e.set_block_kind(.Heading { level: 1 })
+    let lay2 = ink.layout_doc(e.doc, 20000i64, ink.LayoutOptions.default())
+    assert lay2.blocks[0u64].height == 1792i64
+    assert lay2.blocks[0u64].height > lay.blocks[0u64].height
+}
+
+test "scalar measurer gives wide scalars a full em" {
+    let doc = ink.Doc.from_text("你好ab")
+    let lay = ink.layout_doc(doc, 8000i64, ink.LayoutOptions.default())
+    assert lay.lines.len() == 1
+    assert lay.lines[0u64].w == 960i64 * 2i64 + 480i64 * 2i64
+    let cb3 = ink.caret_box(lay, doc, ink.Pos { block: 0, byte: 3 })
+    assert cb3.x == 960i64
+    let cb6 = ink.caret_box(lay, doc, ink.Pos { block: 0, byte: 6 })
+    assert cb6.x == 1920i64
+}
+
+test "hit test maps points to positions" {
+    let doc = ink.Doc.from_text("你好")
+    let lay = ink.layout_doc(doc, 8000i64, ink.LayoutOptions.default())
+    let p0 = ink.hit_test_doc(lay, doc, 0i64, 10i64)
+    assert p0 == ink.Pos { block: 0, byte: 0 }
+    let p0b = ink.hit_test_doc(lay, doc, 300i64, 10i64)
+    assert p0b == ink.Pos { block: 0, byte: 0 }
+    let p1 = ink.hit_test_doc(lay, doc, 700i64, 10i64)
+    assert p1 == ink.Pos { block: 0, byte: 3 }
+    let p2 = ink.hit_test_doc(lay, doc, 1700i64, 10i64)
+    assert p2 == ink.Pos { block: 0, byte: 6 }
+    let p3 = ink.hit_test_doc(lay, doc, 5000i64, 10i64)
+    assert p3 == ink.Pos { block: 0, byte: 6 }
+}
+
+test "hit test across blocks" {
+    let doc = ink.Doc.from_text("ab\ncd")
+    let lay = ink.layout_doc(doc, 8000i64, ink.LayoutOptions.default())
+    let p = ink.hit_test_doc(lay, doc, 10i64, lay.blocks[1u64].top + 10i64)
+    assert p.block == 1u64
+    assert p.byte == 0u64
+    let ptop = ink.hit_test_doc(lay, doc, 10i64, 0i64)
+    assert ptop.block == 0u64
+    let pbot = ink.hit_test_doc(lay, doc, 5000i64, lay.height + 500i64)
+    assert pbot.block == 1u64
+    assert pbot.byte == 2u64
+}
+
+test "marks change style and can be measured" {
+    let e = ink.Editor.new_doc(ink.Doc.from_text("bold"))
+    e.select_all()
+    let _ = e.toggle_mark(.Bold)
+    let look = ink.style_for(ink.LayoutOptions.default(), .Paragraph, e.doc.blocks[0u64].runs[0u64].marks)
+    let plain = ink.style_for(ink.LayoutOptions.default(), .Paragraph, ink.Marks.none())
+    assert look.weight == 700u16
+    assert plain.weight == 400u16
+    assert look.flags == 0u8
+}
+
+test "italic and code flags reach TextStyle" {
+    let o = ink.LayoutOptions.default()
+    let m = ink.Marks { italic: true, underline: true, strike: true, code: true }
+    let s = ink.style_for(o, .Paragraph, m)
+    assert (s.flags & ui.tokens.TEXT_FLAG_ITALIC) != 0u8
+    assert (s.flags & ui.tokens.TEXT_FLAG_UNDERLINE) != 0u8
+    assert (s.flags & ui.tokens.TEXT_FLAG_STRIKETHROUGH) != 0u8
+    assert s.font == .Mono
+}
+
+test "caret at wrapped line start uses the right line" {
+    let doc = ink.Doc.from_text("aaa bbb ccc ddd eee")
+    let lay = ink.layout_with(doc, 3i64 * 640i64, ink.LayoutOptions.default(), fixed())
+    assert lay.lines.len() >= 2
+    let last = lay.lines[lay.lines.len() - 1u64]
+    let end = ink.Pos { block: 0, byte: 19 }
+    let cb = ink.caret_box_with(lay, doc, end, fixed())
+    assert cb.line == last.block + lay.lines.len().to_u32() - 1u32
+}

@@ -1,0 +1,160 @@
+namespace ink.markdown_tests
+
+priv fn kind_tag(k: ink.BlockKind) -> str {
+    match k {
+        .Paragraph => "p"
+        .Heading { level } => "h${level}"
+        .Quote => "q"
+        .Bullet => "-"
+        .Numbered => "1"
+        .Code => "c"
+    }
+}
+
+priv fn shape(d: ink.Doc) -> str {
+    let out: str = ""
+    for b in d.blocks {
+        out.push(kind_tag(b.kind))
+        out.push(":")
+        out.push(b.text())
+        out.push(";")
+    }
+    out
+}
+
+priv fn roundtrip(md: str) -> str {
+    let doc = ink.markdown.parse(md)
+    ink.markdown.serialize(doc)
+}
+
+test "parse headings clamp to atx levels" {
+    let d = ink.markdown.parse("# One\n\n## Two\n\nplain")
+    assert d.blocks.len() == 3
+    assert d.blocks[0u64].kind == .Heading { level: 1 }
+    assert d.blocks[0u64].text() == "One"
+    assert d.blocks[1u64].kind == .Heading { level: 2 }
+    assert d.blocks[2u64].kind == .Paragraph
+    let d7 = ink.markdown.parse("####### seven")
+    assert d7.blocks[0u64].kind == .Paragraph
+}
+
+test "inline marks parse into runs" {
+    let runs = ink.markdown.parse_inline("a **bold** and *italic* and `code` and ~~gone~~")
+    let text = ""
+    let bold = false
+    let italic = false
+    let code = false
+    let strike = false
+    for r in runs {
+        text.push(r.text)
+        if r.text == "bold" { bold = r.marks.bold } else { bold = bold }
+        if r.text == "italic" { italic = r.marks.italic } else { italic = italic }
+        if r.text == "code" { code = r.marks.code } else { code = code }
+        if r.text == "gone" { strike = r.marks.strike } else { strike = strike }
+    }
+    assert text == "a bold and italic and code and gone"
+    assert bold && italic && code && strike
+}
+
+test "nested marks combine" {
+    let runs = ink.markdown.parse_inline("**bold *and italic* end**")
+    let got = ""
+    for r in runs { got.push("${r.text}|") }
+    assert got == "bold |and italic| end|"
+    let mid = runs[1u64]
+    assert mid.marks.bold && mid.marks.italic
+    let both = ink.markdown.parse_inline("***both***")
+    assert both.len() == 1
+    assert both[0u64].text == "both" && both[0u64].marks.bold && both[0u64].marks.italic
+}
+
+test "unclosed markers stay literal" {
+    let runs = ink.markdown.parse_inline("**open and `tick")
+    let text = ""
+    for r in runs { text.push(r.text) }
+    assert text == "**open and `tick"
+}
+
+test "escapes keep marker characters literal" {
+    let runs = ink.markdown.parse_inline("\\*not italic\\* and \\\\slash")
+    assert runs.len() == 1
+    assert runs[0u64].text == "*not italic* and \\slash"
+    assert !runs[0u64].marks.italic
+}
+
+test "slash emphasis and underscores parse" {
+    let r1 = ink.markdown.parse_inline("_under_ and __bold__")
+    let t1 = ""
+    for r in r1 { t1.push(r.text) }
+    assert t1 == "under and bold"
+    assert r1.len() == 3
+    assert r1[0u64].marks.italic
+    assert !r1[1u64].marks.bold
+    assert r1[2u64].marks.bold
+}
+
+test "lists, quotes and code fences" {
+    let md = "# Title\n\n> quoted **text**\n\n- one\n- two\n\n1. first\n2. second\n\n```\ncode **not bold**\nline two\n```"
+    let d = ink.markdown.parse(md)
+    assert shape(d) == "h1:Title;q:quoted text;-:one;-:two;1:first;1:second;c:code **not bold**;c:line two;"
+    assert d.blocks[2u64].runs[0u64].text == "one"
+    let quote_runs = d.blocks[1u64].runs
+    assert quote_runs[1u64].marks.bold
+    let code_runs = d.blocks[7u64].runs
+    assert code_runs.len() == 1 && !code_runs[0u64].marks.bold
+}
+
+test "empty input parses to one empty paragraph" {
+    let d = ink.markdown.parse("")
+    assert d.blocks.len() == 1
+    assert d.blocks[0u64].kind == .Paragraph
+    assert ink.markdown.serialize(d) == ""
+}
+
+test "serialize produces canonical markdown" {
+    let d = ink.markdown.parse("# Title\n\nHello **bold** and `code`\n\n- item\n- item 2\n\n1. a\n2. b\n\n```\nx = 1\n```")
+    let md = ink.markdown.serialize(d)
+    assert md.contains("# Title\n")
+    assert md.contains("Hello **bold** and `code`")
+    assert md.contains("- item\n- item 2\n")
+    assert md.contains("1. a\n2. b\n")
+    assert md.contains("```\nx = 1\n```")
+    assert !md.ends_with("\n")
+}
+
+test "roundtrip keeps structure stable" {
+    let md = "# Title\n\npara **b** *i* ~~s~~ `c`\n\n> q\n\n- a\n- b\n\n1. x\n2. y\n\n```\nz\n```"
+    let once = roundtrip(md)
+    let twice = roundtrip(once)
+    assert once == twice
+    let d1 = ink.markdown.parse(md)
+    let d2 = ink.markdown.parse(once)
+    assert shape(d1) == shape(d2)
+}
+
+test "serialize escapes literal markers" {
+    let e = ink.Editor.new("")
+    e.insert_text("a*b*c")
+    let md = ink.markdown.serialize(e.doc)
+    assert md == "a\\*b\\*c"
+    let back = ink.markdown.parse(md)
+    assert back.blocks[0u64].text() == "a*b*c"
+    assert !back.blocks[0u64].runs[0u64].marks.italic
+}
+
+test "parse serialize roundtrip with editor edits" {
+    let doc = ink.markdown.parse("hello **world**")
+    let ed = ink.Editor.new_doc(doc)
+    ed.set_caret(ink.Pos { block: 0, byte: 5 }, false)
+    ed.insert_text(" rich")
+    ed.select_all()
+    let md = ink.markdown.serialize(ed.doc)
+    assert md == "hello rich **world**"
+    let back = ink.markdown.parse(md)
+    assert back.blocks[0u64].text() == "hello rich world"
+}
+
+test "crlf input normalizes" {
+    let d = ink.markdown.parse("# A\r\n\r\nB\r\n")
+    assert shape(d) == "h1:A;p:B;"
+}

@@ -1,0 +1,396 @@
+namespace ink
+
+/// Font sizes and spacing in `Pt64` raw units (1/64 logical point).
+@derive(Copy, Eq, Hash, Show)
+pub struct LayoutOptions {
+    pub h1: i64 = 1792
+    pub h2: i64 = 1408
+    pub h3: i64 = 1152
+    pub h4: i64 = 1024
+    pub body: i64 = 960
+    pub code: i64 = 832
+    pub block_gap: i64 = 384
+    pub list_indent: i64 = 1408
+    pub quote_indent: i64 = 1408
+}
+
+pub fn LayoutOptions.default() -> LayoutOptions {
+    LayoutOptions {}
+}
+
+/// One positioned text fragment inside a laid-out line.
+@derive(Copy, Eq, Hash, Show)
+pub struct RunBox {
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+    pub byte_start: u32
+    pub byte_len: u32
+    pub marks: Marks
+    pub line: u32
+}
+
+/// One laid-out visual line.
+@derive(Copy, Eq, Hash, Show)
+pub struct LineBox {
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+    pub baseline_y: i64
+    pub block: u32
+    pub byte_start: u32
+    pub byte_end: u32
+    pub run_start: u32
+    pub run_len: u32
+}
+
+/// Vertical extent and line range of one block.
+@derive(Copy, Eq, Hash, Show)
+pub struct BlockBox {
+    pub top: i64
+    pub height: i64
+    pub line_start: u32
+    pub line_len: u32
+}
+
+/// Result of laying out a document, in `Pt64` raw units, origin at the top-left.
+pub struct Layout {
+    pub blocks: Vec<BlockBox>
+    pub lines: Vec<LineBox>
+    pub runs: Vec<RunBox>
+    pub width: i64
+    pub height: i64
+    pub options: LayoutOptions
+}
+
+/// Caret geometry for one document position.
+@derive(Copy, Eq, Hash, Show)
+pub struct CaretBox {
+    pub x: i64
+    pub y: i64
+    pub h: i64
+    pub line: u32
+}
+
+/// Deterministic scalar-width measurer: half an em for narrow scalars and one em
+/// for East Asian wide scalars. Good enough for headless layout and rough UI bounds;
+/// replace it with a real font measurer through `layout_with`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ScalarMeasurer {}
+
+impl ui.tokens.RichMeasurer for ScalarMeasurer {
+    fn measure_text(_m: ScalarMeasurer, text: view str, style: ui.tokens.TextStyle) -> i64 {
+        let sz: i64 = style.size.raw
+        let half: i64 = sz / 2i64
+        let acc: i64 = 0
+        for c in text.chars() {
+            let wide = (c >= 0x1100u32 && c <= 0x115Fu32)
+                || (c >= 0x2E80u32 && c <= 0xA4CFu32)
+                || (c >= 0xAC00u32 && c <= 0xD7A3u32)
+                || (c >= 0xF900u32 && c <= 0xFAFFu32)
+                || (c >= 0xFE30u32 && c <= 0xFE4Fu32)
+                || (c >= 0xFF00u32 && c <= 0xFF60u32)
+                || (c >= 0xFFE0u32 && c <= 0xFFE6u32)
+                || (c >= 0x20000u32 && c <= 0x3FFFD)
+            acc = std.i64.saturating_add(acc, if wide { sz } else { half })
+        }
+        acc
+    }
+
+    fn metrics(_m: ScalarMeasurer, style: ui.tokens.TextStyle) -> ui.tokens.RichFontMetrics {
+        let sz: i64 = style.size.raw
+        let asc: i64 = (sz * 4i64) / 5i64
+        let desc: i64 = sz - asc
+        ui.tokens.RichFontMetrics {
+            ascent: asc
+            descent: desc
+            leading: 0i64
+            cap_height: (sz * 7i64) / 10i64
+            x_height: sz / 2i64
+        }
+    }
+}
+
+/// Style for a block kind plus inline marks. Used by both layout and painting.
+pub fn style_for(options: LayoutOptions, kind: BlockKind, marks: Marks) -> ui.tokens.TextStyle {
+    let size_raw: i64 = match kind {
+        .Heading { level } => {
+            if level <= 1u8 { options.h1 }
+            else if level == 2u8 { options.h2 }
+            else if level == 3u8 { options.h3 }
+            else { options.h4 }
+        }
+        .Code => options.code
+        _ => options.body
+    }
+    let flags: u8 = 0u8
+    if marks.italic { flags |= ui.tokens.TEXT_FLAG_ITALIC }
+    if marks.underline { flags |= ui.tokens.TEXT_FLAG_UNDERLINE }
+    if marks.strike { flags |= ui.tokens.TEXT_FLAG_STRIKETHROUGH }
+    let weight: u16 = if marks.bold { 700u16 } else { 400u16 }
+    let font: ui.tokens.FontSlot = if kind is .Code || marks.code { .Mono } else { .Ui }
+    ui.tokens.TextStyle {
+        size: ui.tokens.Pt64 { raw: size_raw }
+        weight
+        font
+        flags
+        ..ui.tokens.TextStyle.default()
+    }
+}
+
+priv fn line_height(m: ui.tokens.RichFontMetrics, style: ui.tokens.TextStyle) -> i64 {
+    let lh = m.ascent + m.descent + m.leading
+    if lh > 0i64 { lh } else { (style.size.raw * 3i64) / 2i64 }
+}
+
+/// Lay out a document with a custom measurer.
+pub fn layout_with<M: ui.tokens.RichMeasurer>(
+    doc: Doc,
+    max_width: i64,
+    options: LayoutOptions,
+    m: M,
+) -> Layout {
+    let mw: i64 = if max_width < 1i64 { 1i64 } else { max_width }
+    let blocks: Vec<BlockBox> = []
+    let lines: Vec<LineBox> = []
+    let runs: Vec<RunBox> = []
+    let y_cursor: i64 = 0
+    let max_w: i64 = 0
+    for bi in 0..doc.blocks.len() {
+        let b = doc.blocks[bi]
+        if bi > 0 {
+            y_cursor = std.i64.saturating_add(y_cursor, options.block_gap)
+        }
+        let block_top = y_cursor
+        let indent: i64 = match b.kind {
+            .Quote => options.quote_indent
+            .Bullet | .Numbered => options.list_indent
+            _ => 0i64
+        }
+        let block_mw: i64 = if mw > indent + 1i64 { mw - indent } else { 1i64 }
+        let block_style = style_for(options, b.kind, Marks.none())
+        let rd = ui.tokens.RichDoc.new()
+        let style0: u16 = match rd.push_style(block_style) {
+            .Ok(ix) => ix
+            .Err(_) => 0u16
+        }
+        for r in b.runs {
+            if r.text.is_empty() { continue }
+            let st = style_for(options, b.kind, r.marks)
+            let s_ix: u16 = match rd.push_style(st) {
+                .Ok(ix) => ix
+                .Err(_) => style0
+            }
+            let _ = rd.push_text(r.text, s_ix)
+        }
+        let out = ui.tokens.RichLayout.new()
+        let res = ui.tokens.layout_rich(rd, block_mw, m, mut out)
+        let ok = res.is_ok() && out.lines.len() > 0u64
+        let line_start: u32 = lines.len().to_u32()
+        let block_h: i64 = 0i64
+        if ok {
+            for li in 0..out.lines.len() {
+                let ln = out.lines[li]
+                let line_ix: u32 = lines.len().to_u32()
+                let first_run: u32 = runs.len().to_u32()
+                let bstart: u32 = 0u32
+                let bend: u32 = 0u32
+                let have_bounds = false
+                let rs: u64 = ln.run_start.to_u64()
+                let re: u64 = rs + ln.run_len.to_u64()
+                for ri in rs..re {
+                    let pr = out.runs[ri]
+                    if pr.is_atom || pr.is_ellipsis { continue }
+                    let marks = b.marks_at(pr.byte_start.to_u64())
+                    runs.push(RunBox {
+                        x: indent + pr.x
+                        y: block_top + pr.y
+                        w: pr.width
+                        h: ln.height
+                        byte_start: pr.byte_start
+                        byte_len: pr.byte_len
+                        marks
+                        line: line_ix
+                    })
+                    let s0: u32 = pr.byte_start
+                    let e0: u32 = pr.byte_start + pr.byte_len
+                    if !have_bounds {
+                        bstart = s0
+                        bend = e0
+                        have_bounds = true
+                    } else {
+                        if s0 < bstart { bstart = s0 }
+                        if e0 > bend { bend = e0 }
+                    }
+                }
+                let y_rel: i64 = if ln.y < 0i64 { 0i64 } else { ln.y }
+                lines.push(LineBox {
+                    x: indent
+                    y: block_top + y_rel
+                    w: ln.width
+                    h: ln.height
+                    baseline_y: block_top + ln.baseline_y
+                    block: bi.to_u32()
+                    byte_start: bstart
+                    byte_end: bend
+                    run_start: first_run
+                    run_len: runs.len().to_u32() - first_run
+                })
+                let bottom = y_rel + ln.height
+                if bottom > block_h { block_h = bottom }
+                if indent + ln.width > max_w { max_w = indent + ln.width }
+            }
+            if out.total_height > block_h { block_h = out.total_height }
+        } else {
+            let fm = ui.tokens.RichMeasurer.metrics(m, block_style)
+            let hh: i64 = line_height(fm, block_style)
+            let first_run: u32 = runs.len().to_u32()
+            lines.push(LineBox {
+                x: indent
+                y: block_top
+                w: 0i64
+                h: hh
+                baseline_y: block_top + fm.ascent
+                block: bi.to_u32()
+                byte_start: 0u32
+                byte_end: 0u32
+                run_start: first_run
+                run_len: 0u32
+            })
+            block_h = hh
+        }
+        let line_len: u32 = lines.len().to_u32() - line_start
+        blocks.push(BlockBox { top: block_top, height: block_h, line_start, line_len })
+        y_cursor = block_top + block_h
+    }
+    Layout { blocks, lines, runs, width: max_w, height: y_cursor, options }
+}
+
+/// Lay out with the built-in `ScalarMeasurer`.
+pub fn layout_doc(doc: Doc, max_width: i64, options: LayoutOptions) -> Layout {
+    layout_with(doc, max_width, options, ScalarMeasurer {})
+}
+
+/// Caret geometry for a document position using a custom measurer.
+pub fn caret_box_with<M: ui.tokens.RichMeasurer>(
+    layout: Layout,
+    doc: Doc,
+    pos: Pos,
+    m: M,
+) -> CaretBox {
+    let p = doc.clamp_pos(pos)
+    if layout.blocks.is_empty() {
+        return CaretBox { x: 0i64, y: 0i64, h: 0i64, line: 0u32 }
+    }
+    let bb = layout.blocks[p.block]
+    let first = bb.line_start.to_u64()
+    let end = first + bb.line_len.to_u64()
+    let chosen: u64 = for i in first..end {
+        let ln = layout.lines[i]
+        let bs = ln.byte_start.to_u64()
+        let be = ln.byte_end.to_u64()
+        if p.byte >= bs && p.byte <= be { break i }
+    } else {
+        if end > first { end - 1u64 } else { first }
+    }
+    let ln = layout.lines[chosen]
+    let x: i64 = ln.x
+    let have = false
+    let rs: u64 = ln.run_start.to_u64()
+    let re: u64 = rs + ln.run_len.to_u64()
+    for ri in rs..re {
+        let rb = layout.runs[ri]
+        let a: u64 = rb.byte_start.to_u64()
+        let b: u64 = a + rb.byte_len.to_u64()
+        if p.byte >= a && p.byte <= b {
+            let text = doc.blocks[p.block].text()
+            let style = style_for(layout.options, doc.blocks[p.block].kind, rb.marks)
+            let prefix: view str = text[a..p.byte]
+            x = rb.x + ui.tokens.RichMeasurer.measure_text(m, prefix, style)
+            have = true
+            break
+        }
+    }
+    if !have {
+        x = ln.x + ln.w
+    }
+    CaretBox { x, y: ln.y, h: ln.h, line: chosen.to_u32() }
+}
+
+/// Caret geometry with the built-in `ScalarMeasurer`.
+pub fn caret_box(layout: Layout, doc: Doc, pos: Pos) -> CaretBox {
+    caret_box_with(layout, doc, pos, ScalarMeasurer {})
+}
+
+priv fn next_boundary_in(text: str, from: u64, limit: u64) -> u64 {
+    let b = from + 1u64
+    let i = b
+    while i < limit && !text.is_char_boundary(i) { i += 1u64 }
+    i
+}
+
+/// Map a point in layout coordinates to the nearest document position.
+pub fn hit_test_with<M: ui.tokens.RichMeasurer>(
+    layout: Layout,
+    doc: Doc,
+    x: i64,
+    y: i64,
+    m: M,
+) -> Pos {
+    if layout.blocks.is_empty() || doc.blocks.is_empty() {
+        return Pos { block: 0, byte: 0 }
+    }
+    let bi: u64 = 0
+    for i in 0..layout.blocks.len() {
+        if y >= layout.blocks[i].top { bi = i }
+    }
+    let bb = layout.blocks[bi]
+    let first = bb.line_start.to_u64()
+    let end = first + bb.line_len.to_u64()
+    let li = first
+    for i in first..end {
+        if y >= layout.lines[i].y { li = i }
+    }
+    let ln = layout.lines[li]
+    let text = doc.blocks[bi].text()
+    let rs: u64 = ln.run_start.to_u64()
+    let re: u64 = rs + ln.run_len.to_u64()
+    let any = false
+    for ri in rs..re {
+        let rb = layout.runs[ri]
+        any = true
+        let a: u64 = rb.byte_start.to_u64()
+        let b: u64 = a + rb.byte_len.to_u64()
+        if x < rb.x {
+            return Pos { block: bi, byte: a }
+        }
+        let right = rb.x + rb.w
+        if x <= right {
+            let style = style_for(layout.options, doc.blocks[bi].kind, rb.marks)
+            let cur = a
+            let x_left = rb.x
+            while cur < b {
+                let nb = next_boundary_in(text, cur, b)
+                let part: view str = text[a..nb]
+                let x_right = rb.x + ui.tokens.RichMeasurer.measure_text(m, part, style)
+                if x < x_left + (x_right - x_left) / 2i64 {
+                    return Pos { block: bi, byte: cur }
+                }
+                cur = nb
+                x_left = x_right
+            }
+            return Pos { block: bi, byte: b }
+        }
+    }
+    if !any {
+        return Pos { block: bi, byte: ln.byte_start.to_u64() }
+    }
+    Pos { block: bi, byte: ln.byte_end.to_u64() }
+}
+
+/// Hit test with the built-in `ScalarMeasurer`.
+pub fn hit_test_doc(layout: Layout, doc: Doc, x: i64, y: i64) -> Pos {
+    hit_test_with(layout, doc, x, y, ScalarMeasurer {})
+}

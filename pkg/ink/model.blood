@@ -1,0 +1,573 @@
+namespace ink
+
+/// Character styles carried by an inline run.
+@derive(Copy, Eq, Hash, Show)
+pub struct Marks {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub strike: bool = false
+    pub code: bool = false
+}
+
+/// One toggleable inline style.
+@derive(Copy, Eq, Hash, Show)
+pub enum Mark {
+    Bold
+    Italic
+    Underline
+    Strike
+    Code
+}
+
+/// Block-level role of a paragraph or container.
+@derive(Copy, Eq, Hash, Show)
+pub enum BlockKind {
+    Paragraph
+    Heading { level: u8 }
+    Quote
+    Bullet
+    Numbered
+    Code
+}
+
+/// A styled run of UTF-8 text. Runs are non-empty by convention.
+pub struct Run {
+    pub text: str
+    pub marks: Marks
+}
+
+/// A block holds inline runs; its plain text is the concatenation of run texts.
+pub struct Block {
+    pub kind: BlockKind
+    pub runs: Vec<Run>
+}
+
+/// A position: block index plus UTF-8 byte offset inside that block's plain text.
+@derive(Copy, Eq, Hash, Show)
+pub struct Pos {
+    pub block: u64
+    pub byte: u64
+}
+
+/// A selection with a fixed anchor and a moving caret.
+@derive(Copy, Eq, Hash, Show)
+pub struct Selection {
+    pub anchor: Pos
+    pub caret: Pos
+}
+
+/// An ordered list of blocks. Every document keeps at least one block.
+pub struct Doc {
+    pub blocks: Vec<Block>
+}
+
+pub fn Marks.none() -> Marks {
+    Marks {}
+}
+
+pub fn Marks.all() -> Marks {
+    Marks { bold: true, italic: true, underline: true, strike: true, code: true }
+}
+
+pub fn Marks.has(m: Marks, k: Mark) -> bool {
+    match k {
+        .Bold => m.bold
+        .Italic => m.italic
+        .Underline => m.underline
+        .Strike => m.strike
+        .Code => m.code
+    }
+}
+
+pub fn Marks.with(m: Marks, k: Mark, on: bool) -> Marks {
+    match k {
+        .Bold => Marks { bold: on, ..m }
+        .Italic => Marks { italic: on, ..m }
+        .Underline => Marks { underline: on, ..m }
+        .Strike => Marks { strike: on, ..m }
+        .Code => Marks { code: on, ..m }
+    }
+}
+
+pub fn Marks.and(a: Marks, b: Marks) -> Marks {
+    Marks {
+        bold: a.bold && b.bold
+        italic: a.italic && b.italic
+        underline: a.underline && b.underline
+        strike: a.strike && b.strike
+        code: a.code && b.code
+    }
+}
+
+pub fn Run.new(text: str, marks: Marks) -> Run {
+    Run { text: text.clone(), marks }
+}
+
+/// Merge adjacent non-empty runs that carry identical marks.
+priv fn merge_runs(move runs: Vec<Run>) -> Vec<Run> {
+    let res: Vec<Run> = []
+    for r in move runs {
+        if r.text.is_empty() { continue }
+        if !res.is_empty() {
+            let last_ix = res.len() - 1u64
+            if res[last_ix].marks == r.marks {
+                let merged = res[last_ix].text.clone()
+                merged.push(r.text)
+                res[last_ix] = Run { text: merged, marks: r.marks }
+                continue
+            }
+        }
+        res.push(r)
+    }
+    res
+}
+
+pub fn Pos.le(a: Pos, b: Pos) -> bool {
+    a.block < b.block || (a.block == b.block && a.byte <= b.byte)
+}
+
+pub fn Pos.lt(a: Pos, b: Pos) -> bool {
+    a.block < b.block || (a.block == b.block && a.byte < b.byte)
+}
+
+pub fn Pos.min(a: Pos, b: Pos) -> Pos {
+    if a.le(b) { a } else { b }
+}
+
+pub fn Pos.max(a: Pos, b: Pos) -> Pos {
+    if a.le(b) { b } else { a }
+}
+
+pub fn Selection.start(s: Selection) -> Pos {
+    Pos.min(s.anchor, s.caret)
+}
+
+pub fn Selection.end(s: Selection) -> Pos {
+    Pos.max(s.anchor, s.caret)
+}
+
+pub fn Selection.is_empty(s: Selection) -> bool {
+    s.anchor == s.caret
+}
+
+pub fn Block.new(kind: BlockKind) -> Block {
+    Block { kind, runs: [] }
+}
+
+pub fn Block.with_text(kind: BlockKind, text: str) -> Block {
+    let runs: Vec<Run> = []
+    if !text.is_empty() {
+        runs.push(Run { text: text.clone(), marks: Marks.none() })
+    }
+    Block { kind, runs }
+}
+
+/// Concatenated plain text of a block.
+pub fn Block.text(b: Block) -> str {
+    let out: str = ""
+    for r in b.runs {
+        if !r.text.is_empty() { out.push(r.text) }
+    }
+    out
+}
+
+/// Plain text length in UTF-8 bytes.
+pub fn Block.len(b: Block) -> u64 {
+    let n: u64 = 0
+    for r in b.runs {
+        n += r.text.len()
+    }
+    n
+}
+
+/// Marks in effect for typing at `byte`: the run to the left of the caret,
+/// or the first run when the caret is at offset zero.
+pub fn Block.marks_at(b: Block, byte: u64) -> Marks {
+    let off: u64 = 0
+    let last = Marks.none()
+    for r in b.runs {
+        let rlen = r.text.len()
+        if rlen == 0 { continue }
+        let rend = off + rlen
+        if byte <= rend && (byte > off || off == 0) {
+            return r.marks
+        }
+        off = rend
+        last = r.marks
+    }
+    last
+}
+
+/// Replace the plain-text range `[start, end)` with `text` carrying `marks`.
+/// Offsets must fall on UTF-8 boundaries and lie within the block.
+pub fn Block.replace_range(mut b: Block, start: u64, end: u64, text: str, marks: Marks) {
+    let out: Vec<Run> = []
+    let off: u64 = 0
+    for r in b.runs {
+        let rlen = r.text.len()
+        let rstart = off
+        let rend = off + rlen
+        off = rend
+        if rlen == 0 { continue }
+        if rstart < start {
+            let take = if start < rend { start - rstart } else { rlen }
+            if take > 0 {
+                out.push(Run { text: r.text[0..take].clone(), marks: r.marks })
+            }
+        }
+    }
+    if !text.is_empty() {
+        out.push(Run { text: text.clone(), marks })
+    }
+    let off2: u64 = 0
+    for r in b.runs {
+        let rlen = r.text.len()
+        let rstart = off2
+        let rend = off2 + rlen
+        off2 = rend
+        if rlen == 0 { continue }
+        if rend > end {
+            let from = if end > rstart { end - rstart } else { 0 }
+            if from < rlen {
+                out.push(Run { text: r.text[from..rlen].clone(), marks: r.marks })
+            }
+        }
+    }
+    b.runs = merge_runs(move out)
+}
+
+/// Split a block's runs at byte offset `at` into a left and a right list.
+pub fn Block.split_runs(b: Block, at: u64) -> (Vec<Run>, Vec<Run>) {
+    let left: Vec<Run> = []
+    let right: Vec<Run> = []
+    let off: u64 = 0
+    for r in b.runs {
+        let rlen = r.text.len()
+        let rstart = off
+        let rend = off + rlen
+        off = rend
+        if rlen == 0 { continue }
+        if rstart < at {
+            let take = if at < rend { at - rstart } else { rlen }
+            if take > 0 {
+                left.push(Run { text: r.text[0..take].clone(), marks: r.marks })
+            }
+        }
+        if rend > at {
+            let from = if at > rstart { at - rstart } else { 0 }
+            if from < rlen {
+                right.push(Run { text: r.text[from..rlen].clone(), marks: r.marks })
+            }
+        }
+    }
+    (left, right)
+}
+
+/// Toggle `mark` on or off across `[start, end)` inside one block, splitting runs as needed.
+pub fn Block.set_mark_range(mut b: Block, start: u64, end: u64, mark: Mark, on: bool) {
+    let out: Vec<Run> = []
+    let off: u64 = 0
+    for r in b.runs {
+        let rlen = r.text.len()
+        let rstart = off
+        let rend = off + rlen
+        off = rend
+        if rlen == 0 { continue }
+        if rstart < start {
+            let take_end = if start < rend { start } else { rend }
+            if take_end > rstart {
+                out.push(Run { text: r.text[0..take_end - rstart].clone(), marks: r.marks })
+            }
+        }
+        let in_start = if start > rstart { start } else { rstart }
+        let in_end = if end < rend { end } else { rend }
+        if in_end > in_start {
+            out.push(Run {
+                text: r.text[in_start - rstart..in_end - rstart].clone()
+                marks: r.marks.with(mark, on)
+            })
+        }
+        if rend > end {
+            let from = if end > rstart { end } else { rstart }
+            if from < rend {
+                out.push(Run { text: r.text[from - rstart..rlen].clone(), marks: r.marks })
+            }
+        }
+    }
+    b.runs = merge_runs(move out)
+}
+
+/// Whether every non-empty piece of `[start, end)` inside the block has `mark`.
+pub fn Block.range_has_mark(b: Block, start: u64, end: u64, mark: Mark) -> bool {
+    let off: u64 = 0
+    let covered = false
+    let all = true
+    for r in b.runs {
+        let rlen = r.text.len()
+        let rstart = off
+        let rend = off + rlen
+        off = rend
+        if rlen == 0 { continue }
+        let in_start = if start > rstart { start } else { rstart }
+        let in_end = if end < rend { end } else { rend }
+        if in_end > in_start {
+            covered = true
+            if !r.marks.has(mark) { all = false }
+        }
+    }
+    covered && all
+}
+
+/// Intersection of marks of all runs overlapping `[start, end)` in one block.
+pub fn Block.common_marks_range(b: Block, start: u64, end: u64) -> Marks {
+    let off: u64 = 0
+    let acc = Marks.all()
+    for r in b.runs {
+        let rlen = r.text.len()
+        let rstart = off
+        let rend = off + rlen
+        off = rend
+        if rlen == 0 { continue }
+        let in_start = if start > rstart { start } else { rstart }
+        let in_end = if end < rend { end } else { rend }
+        if in_end > in_start {
+            acc = acc.and(r.marks)
+        }
+    }
+    acc
+}
+
+pub fn Doc.new() -> Doc {
+    let blocks: Vec<Block> = []
+    blocks.push(Block.new(.Paragraph))
+    Doc { blocks }
+}
+
+/// Build a paragraph document from plain text, one paragraph per line.
+pub fn Doc.from_text(text: str) -> Doc {
+    let normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    let lines = normalized.split("\n")
+    let blocks: Vec<Block> = []
+    for line in lines {
+        blocks.push(Block.with_text(.Paragraph, line))
+    }
+    if blocks.is_empty() {
+        blocks.push(Block.new(.Paragraph))
+    }
+    Doc { blocks }
+}
+
+/// Plain text joining blocks with `\n`.
+pub fn Doc.to_text(d: Doc) -> str {
+    let out: str = ""
+    for i in 0..d.blocks.len() {
+        if i > 0 { out.push("\n") }
+        out.push(d.blocks[i].text())
+    }
+    out
+}
+
+pub fn Doc.block_count(d: Doc) -> u64 {
+    d.blocks.len()
+}
+
+pub fn Doc.block_text(d: Doc, ix: u64) -> str {
+    if ix >= d.blocks.len() { return "" }
+    d.blocks[ix].text()
+}
+
+pub fn Doc.block_len(d: Doc, ix: u64) -> u64 {
+    if ix >= d.blocks.len() { return 0 }
+    d.blocks[ix].len()
+}
+
+/// Clamp a position into the document and snap it to a UTF-8 boundary.
+pub fn Doc.clamp_pos(d: Doc, p: Pos) -> Pos {
+    if d.blocks.is_empty() { return Pos { block: 0, byte: 0 } }
+    let last = d.blocks.len() - 1
+    let block = if p.block > last { last } else { p.block }
+    let text = d.blocks[block].text()
+    let len = text.len()
+    let byte = if p.byte > len { len } else { p.byte }
+    Pos { block, byte: text.floor_char_boundary(byte) }
+}
+
+pub fn Doc.clamp_selection(d: Doc, s: Selection) -> Selection {
+    Selection { anchor: d.clamp_pos(s.anchor), caret: d.clamp_pos(s.caret) }
+}
+
+/// Marks for typing at a position.
+pub fn Doc.marks_at(d: Doc, p: Pos) -> Marks {
+    let q = d.clamp_pos(p)
+    d.blocks[q.block].marks_at(q.byte)
+}
+
+/// Plain text inside a selection, with `\n` between blocks.
+pub fn Doc.range_text(d: Doc, sel: Selection) -> str {
+    let s = sel.start()
+    let e = sel.end()
+    let out: str = ""
+    if s == e || d.blocks.is_empty() { return out }
+    for ix in s.block..=e.block {
+        let text = d.blocks[ix].text()
+        let a = if ix == s.block { s.byte } else { 0 }
+        let b = if ix == e.block { e.byte } else { text.len() }
+        if b > a {
+            if ix > s.block { out.push("\n") }
+            out.push(text[a..b])
+        }
+    }
+    out
+}
+
+/// Insert text at a position without splitting blocks.
+pub fn Doc.insert_at(mut d: Doc, at: Pos, text: str, marks: Marks) {
+    if text.is_empty() { return }
+    let p = d.clamp_pos(at)
+    d.blocks[p.block].replace_range(p.byte, p.byte, text, marks)
+}
+
+/// Delete everything between two positions, merging blocks when they differ.
+pub fn Doc.delete_range(mut d: Doc, from: Pos, to: Pos) {
+    let a = d.clamp_pos(from)
+    let b = d.clamp_pos(to)
+    if a == b { return }
+    let lo = Pos.min(a, b)
+    let hi = Pos.max(a, b)
+    if lo.block == hi.block {
+        d.blocks[lo.block].replace_range(lo.byte, hi.byte, "", Marks.none())
+        return
+    }
+    let left_block = d.blocks[lo.block].clone()
+    let right_block = d.blocks[hi.block].clone()
+    let (left, _) = left_block.split_runs(lo.byte)
+    let (_, right) = right_block.split_runs(hi.byte)
+    let kind = d.blocks[lo.block].kind
+    let runs = left
+    for r in move right {
+        runs.push(move r)
+    }
+    d.blocks[lo.block] = Block { kind, runs }
+    d.blocks.truncate(lo.block + 1)
+}
+
+/// Split the block at `at` and return the start of the new following block.
+/// Headings and quotes continue as paragraphs; lists and code keep their kind.
+pub fn Doc.split_block(mut d: Doc, at: Pos) -> Pos {
+    let p = d.clamp_pos(at)
+    let blk = d.blocks[p.block].clone()
+    let (left, right) = blk.split_runs(p.byte)
+    let kind = blk.kind
+    d.blocks[p.block] = Block { kind, runs: left }
+    let right_kind: BlockKind = match kind {
+        .Heading { .. } | .Quote => .Paragraph
+        .Bullet => .Bullet
+        .Numbered => .Numbered
+        .Code => .Code
+        .Paragraph => .Paragraph
+    }
+    let blocks: Vec<Block> = Vec.with_capacity(d.blocks.len() + 1)
+    for i in 0..(p.block + 1) {
+        blocks.push(d.blocks[i].clone())
+    }
+    blocks.push(Block { kind: right_kind, runs: right })
+    for i in (p.block + 1)..d.blocks.len() {
+        blocks.push(d.blocks[i].clone())
+    }
+    d.blocks = blocks
+    Pos { block: p.block + 1, byte: 0 }
+}
+
+/// Apply a mark to every block intersecting the selection.
+pub fn Doc.set_mark_range(mut d: Doc, sel: Selection, mark: Mark, on: bool) {
+    let s = d.clamp_selection(sel).start()
+    let e = d.clamp_selection(sel).end()
+    if s == e { return }
+    for ix in s.block..=e.block {
+        let len = d.block_len(ix)
+        let start = if ix == s.block { s.byte } else { 0 }
+        let end = if ix == e.block { e.byte } else { len }
+        if end > start {
+            d.blocks[ix].set_mark_range(start, end, mark, on)
+        }
+    }
+}
+
+/// Whether every covered piece of the selection has `mark`.
+pub fn Doc.range_has_mark(d: Doc, sel: Selection, mark: Mark) -> bool {
+    let s = d.clamp_selection(sel).start()
+    let e = d.clamp_selection(sel).end()
+    if s == e {
+        return d.marks_at(s).has(mark)
+    }
+    let covered = false
+    let all = true
+    for ix in s.block..=e.block {
+        let len = d.block_len(ix)
+        let start = if ix == s.block { s.byte } else { 0 }
+        let end = if ix == e.block { e.byte } else { len }
+        if end > start {
+            covered = true
+            if !d.blocks[ix].range_has_mark(start, end, mark) { all = false }
+        }
+    }
+    covered && all
+}
+
+/// Intersection of marks across the selection; for an empty selection,
+/// the marks in effect at the caret.
+pub fn Doc.common_marks(d: Doc, sel: Selection) -> Marks {
+    let c = d.clamp_selection(sel)
+    let s = c.start()
+    let e = c.end()
+    if s == e { return d.marks_at(s) }
+    let acc = Marks.all()
+    for ix in s.block..=e.block {
+        let len = d.block_len(ix)
+        let start = if ix == s.block { s.byte } else { 0 }
+        let end = if ix == e.block { e.byte } else { len }
+        if end > start {
+            acc = acc.and(d.blocks[ix].common_marks_range(start, end))
+        }
+    }
+    acc
+}
+
+/// Set the block kind for every selected block (excluding a trailing block
+/// boundary when the selection ends at byte zero).
+pub fn Doc.set_block_kind(mut d: Doc, sel: Selection, kind: BlockKind) {
+    let c = d.clamp_selection(sel)
+    let s = c.start()
+    let e = c.end()
+    let last = if e.byte == 0 && e.block > s.block { e.block - 1 } else { e.block }
+    for ix in s.block..=last {
+        d.blocks[ix].kind = kind
+    }
+}
+
+/// Step to the previous UTF-8 boundary, crossing into the previous block at offset zero.
+pub fn Doc.prev_boundary(d: Doc, p: Pos) -> Pos {
+    let q = d.clamp_pos(p)
+    if q.byte == 0 {
+        if q.block == 0 { return q }
+        let prev = q.block - 1
+        return Pos { block: prev, byte: d.block_len(prev) }
+    }
+    let text = d.blocks[q.block].text()
+    Pos { block: q.block, byte: text.floor_char_boundary(q.byte - 1) }
+}
+
+/// Step to the next UTF-8 boundary, crossing into the next block at the end.
+pub fn Doc.next_boundary(d: Doc, p: Pos) -> Pos {
+    let q = d.clamp_pos(p)
+    let text = d.blocks[q.block].text()
+    let len = text.len()
+    if q.byte >= len {
+        if q.block + 1 >= d.blocks.len() { return q }
+        return Pos { block: q.block + 1, byte: 0 }
+    }
+    let b = q.byte + 1
+    while b < len && !text.is_char_boundary(b) { b += 1 }
+    Pos { block: q.block, byte: b }
+}

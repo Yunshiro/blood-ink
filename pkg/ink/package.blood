@@ -1,0 +1,6 @@
+Package {
+    name: "ink"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "ui.tokens", source: .Blood }]
+}

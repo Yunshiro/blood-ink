@@ -1,0 +1,214 @@
+namespace ink.ui_tests
+
+priv const WIDTH_RAW: i64 = 23040i64
+
+priv enum Msg {
+    Ed { ev: ink.ui.Event }
+    Noop
+}
+
+priv struct App {
+    st: ink.ui.State
+}
+
+priv fn to_msg(e: ink.ui.Event) -> Msg {
+    Msg.Ed { ev: e.clone() }
+}
+
+priv fn noop_msg(_e: ink.ui.Event) -> Msg {
+    Msg.Noop
+}
+
+priv fn draw(s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(20.0) }, |mut v| {
+        ink.ui.view(mut v, "editor", s.st, ink.ui.Skin.dark(), WIDTH_RAW, noop_msg)
+    })
+}
+
+priv fn sample_editor() -> ink.Editor {
+    let blocks: Vec<ink.Block> = []
+    let h_runs: Vec<ink.Run> = []
+    h_runs.push(ink.Run { text: "Title", marks: ink.Marks { bold: true } })
+    blocks.push(ink.Block { kind: .Heading { level: 1 }, runs: h_runs })
+    let p_runs: Vec<ink.Run> = []
+    p_runs.push(ink.Run { text: "plain ", marks: ink.Marks.none() })
+    p_runs.push(ink.Run { text: "italic", marks: ink.Marks { italic: true, underline: true } })
+    p_runs.push(ink.Run { text: " code", marks: ink.Marks { code: true, strike: true } })
+    blocks.push(ink.Block { kind: .Paragraph, runs: p_runs })
+    let q_runs: Vec<ink.Run> = []
+    q_runs.push(ink.Run { text: "quoted", marks: ink.Marks.none() })
+    blocks.push(ink.Block { kind: .Quote, runs: q_runs })
+    let b_runs: Vec<ink.Run> = []
+    b_runs.push(ink.Run { text: "bullet", marks: ink.Marks.none() })
+    blocks.push(ink.Block { kind: .Bullet, runs: b_runs })
+    let n_runs: Vec<ink.Run> = []
+    n_runs.push(ink.Run { text: "first", marks: ink.Marks.none() })
+    blocks.push(ink.Block { kind: .Numbered, runs: n_runs })
+    let n2_runs: Vec<ink.Run> = []
+    n2_runs.push(ink.Run { text: "second", marks: ink.Marks.none() })
+    blocks.push(ink.Block { kind: .Numbered, runs: n2_runs })
+    let c_runs: Vec<ink.Run> = []
+    c_runs.push(ink.Run { text: "let x = 1", marks: ink.Marks.none() })
+    blocks.push(ink.Block { kind: .Code, runs: c_runs })
+    let ed = ink.Editor.new_doc(ink.Doc { blocks })
+    ed.set_selection(ink.Pos { block: 1, byte: 0 }, ink.Pos { block: 1, byte: 10 })
+    ed.set_preedit("ni")
+    ed
+}
+
+test "editor widget paints a rich document headlessly" {
+    let ed = sample_editor()
+    let app = App { st: ink.ui.State.new(move ed) }
+    let w = ui.Scene.open<Msg>(64, 400.0, 300.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    let id = ui.Id.root().child("root").child("editor")
+    let r = w.rect_of(id) ?? ui.Rect.zero()
+    assert r.w > 100.0 && r.h > 100.0
+    // Re-step once to cover the warmed paint path.
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+}
+
+test "editor widget paints empty and plain documents" {
+    let e0 = ink.ui.State.new(move ink.Editor.new(""))
+    let app0 = App { st: e0 }
+    let w = ui.Scene.open<Msg>(16, 400.0, 200.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app0, mut sh, ui.OutlineText {}, draw)
+    let r0 = w.rect_of(ui.Id.root().child("root").child("editor")) ?? ui.Rect.zero()
+    assert r0.h >= 1.0
+
+    let e1 = ink.ui.State.new(move ink.Editor.new("hello world\nsecond line"))
+    let app1 = App { st: e1 }
+    w.invalidate()
+    let _ = w.step_with(app1, mut sh, ui.OutlineText {}, draw)
+    let r1 = w.rect_of(ui.Id.root().child("root").child("editor")) ?? ui.Rect.zero()
+    assert r1.h > r0.h
+}
+
+test "input_event translates pointer, key, text and IME events" {
+    let ev = ui.InputEvent {
+        kind: .Down { button: .Left, clicks: 1u32 }
+        x: 1.5
+        y: 2.5
+        rect: ui.Rect.new(0.0, 0.0, 300.0, 200.0)
+        mods: ui.Mods { shift: true }
+        time_ns: 0u64
+    }
+    let reply = ink.ui.input_event(move ev, false, to_msg)
+    match move reply {
+        .Send(m) => match m {
+            .Ed { ev } => match ev {
+                .Down { x, y, shift, width } => {
+                    assert x == 1.5 && y == 2.5 && shift
+                    assert width == 19200i64
+                }
+                _ => assert false
+            }
+            .Noop => assert false
+        }
+        _ => assert false
+    }
+    let ev2 = ui.InputEvent {
+        kind: .Move
+        x: 3.0
+        y: 4.0
+        rect: ui.Rect.new(0.0, 0.0, 300.0, 200.0)
+        mods: ui.Mods {}
+        time_ns: 0u64
+    }
+    let idle = ink.ui.input_event(move ev2, false, to_msg)
+    match move idle {
+        .Pass => {}
+        _ => assert false
+    }
+    let ev3 = ui.InputEvent {
+        kind: .Move
+        x: 3.0
+        y: 4.0
+        rect: ui.Rect.new(0.0, 0.0, 300.0, 200.0)
+        mods: ui.Mods {}
+        time_ns: 0u64
+    }
+    let dragging = ink.ui.input_event(move ev3, true, to_msg)
+    match move dragging {
+        .Send(m) => match m {
+            .Ed { ev: .Move { x, y, width } } => {
+                assert x == 3.0 && y == 4.0 && width == 19200i64
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+    let wheel = ui.InputEvent {
+        kind: .Wheel { dx: 0.0, dy: 10.0, precise: false }
+        x: 0.0
+        y: 0.0
+        rect: ui.Rect.new(0.0, 0.0, 300.0, 200.0)
+        mods: ui.Mods {}
+        time_ns: 0u64
+    }
+    let passed = ink.ui.input_event(move wheel, true, to_msg)
+    match move passed {
+        .Pass => {}
+        _ => assert false
+    }
+}
+
+test "apply_editing handles pointer click and drag selection" {
+    let st = ink.ui.State.new(move ink.Editor.new("hello world"))
+    // x = 38 pt, y = 5 pt maps to byte 5 (start of " world").
+    assert ink.ui.apply_editing(mut st, .Down { x: 38.0, y: 5.0, shift: false, width: WIDTH_RAW })
+    assert st.editor.caret == ink.Pos { block: 0, byte: 5 }
+    assert st.dragging
+    assert ink.ui.apply_editing(mut st, .Move { x: 78.0, y: 5.0, width: WIDTH_RAW })
+    assert st.editor.anchor == ink.Pos { block: 0, byte: 5 }
+    assert st.editor.caret.byte > 5u64
+    assert st.editor.selected_text().starts_with(" ")
+    let _ = ink.ui.apply_editing(mut st, .Up)
+    assert !st.dragging
+    // Moves without dragging are ignored.
+    let _ = ink.ui.apply_editing(mut st, .Move { x: 2.0, y: 5.0, width: WIDTH_RAW })
+    assert st.editor.caret.byte > 5u64
+}
+
+test "apply_editing handles keyboard shortcuts and text events" {
+    let st = ink.ui.State.new(move ink.Editor.new("abc"))
+    let cmd = ui.Mods { cmd: true }
+    let shift = ui.Mods { shift: true }
+    let none = ui.Mods {}
+    assert ink.ui.apply_editing(mut st, .Key { key: .Char { ch: 'a' }, mods: cmd, repeat: false })
+    assert st.editor.selected_text() == "abc"
+    assert ink.ui.apply_editing(mut st, .Key { key: .Char { ch: 'B' }, mods: cmd, repeat: false })
+    assert st.editor.active_marks().bold
+    assert ink.ui.apply_editing(mut st, .Key { key: .Char { ch: 'i' }, mods: cmd, repeat: false })
+    assert st.editor.active_marks().italic
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Char { ch: 'a' }, mods: cmd, repeat: false })
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Backspace, mods: none, repeat: false })
+    assert st.editor.plain_text() == ""
+    assert ink.ui.apply_editing(mut st, .Text { text: "hi" })
+    assert st.editor.plain_text() == "hi"
+    assert ink.ui.apply_editing(mut st, .Key { key: .Enter, mods: none, repeat: false })
+    assert st.editor.plain_text() == "hi\n"
+    assert ink.ui.apply_editing(mut st, .Key { key: .Left, mods: shift, repeat: false })
+    assert st.editor.has_selection()
+    assert ink.ui.apply_editing(mut st, .Key { key: .Char { ch: 'z' }, mods: cmd, repeat: false })
+    assert st.editor.plain_text() == "hi"
+    assert ink.ui.apply_editing(mut st, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true, shift: true }, repeat: false })
+    assert st.editor.plain_text() == "hi\n"
+}
+
+test "apply_editing handles IME composition and blur" {
+    let st = ink.ui.State.new(move ink.Editor.new("x"))
+    assert ink.ui.apply_editing(mut st, .Composing { text: "ni" })
+    assert st.editor.preedit == "ni"
+    assert ink.ui.apply_editing(mut st, .Text { text: "你" })
+    assert st.editor.preedit == ""
+    assert st.editor.plain_text() == "你x"
+    assert ink.ui.apply_editing(mut st, .Composing { text: "hao" })
+    assert ink.ui.apply_editing(mut st, .Blur)
+    assert st.editor.preedit == ""
+}
