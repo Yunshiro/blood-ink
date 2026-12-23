@@ -1,0 +1,117 @@
+namespace ink
+
+// Face ids mirror `ui.FACE_REGULAR`, `ui.FACE_BOLD`, and `ui.FACE_MONO`; the core package
+// stays independent of `pkg/ui`, so it stores the numeric slots directly.
+pub const MEASURE_FACE_REGULAR: u8 = 0u8
+pub const MEASURE_FACE_BOLD: u8 = 3u8
+pub const MEASURE_FACE_MONO: u8 = 4u8
+
+/// Whether a scalar occupies a full em in the built-in scalar fallback.
+pub fn is_wide_scalar(cp: u32) -> bool {
+    (cp >= 0x1100u32 && cp <= 0x115Fu32)
+        || (cp >= 0x2E80u32 && cp <= 0xA4CFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFE30u32 && cp <= 0xFE4Fu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFF60u32)
+        || (cp >= 0xFFE0u32 && cp <= 0xFFE6u32)
+        || (cp >= 0x20000u32 && cp <= 0x3FFFD)
+}
+
+/// Built-in scalar advance for one scalar: half an em narrow, a full em wide.
+pub fn scalar_advance(size_raw: i64, cp: u32) -> i64 {
+    if is_wide_scalar(cp) { size_raw } else { size_raw / 2i64 }
+}
+
+/// Fallback vertical metrics for `size_raw` when the host provides none.
+pub fn scalar_metrics(size_raw: i64) -> ui.tokens.RichFontMetrics {
+    let asc: i64 = (size_raw * 4i64) / 5i64
+    let desc: i64 = size_raw - asc
+    ui.tokens.RichFontMetrics {
+        ascent: asc
+        descent: desc
+        leading: 0i64
+        cap_height: (size_raw * 7i64) / 10i64
+        x_height: size_raw / 2i64
+    }
+}
+
+/// Which paint/measurement face a `TextStyle` uses.
+pub fn measure_face(style: ui.tokens.TextStyle) -> u8 {
+    if style.font is .Mono {
+        MEASURE_FACE_MONO
+    } else if style.weight >= 700u16 {
+        MEASURE_FACE_BOLD
+    } else {
+        MEASURE_FACE_REGULAR
+    }
+}
+
+priv fn width_key(size_raw: i64, face: u8, cp: u32) -> u64 {
+    let su: u64 = if size_raw < 0i64 { 0u64 } else { size_raw.to_u64() }
+    (su << 32u64) | ((face.to_u64() & 0xFFu64) << 24u64) | (cp.to_u64() & 0xFFFFFFu64)
+}
+
+priv fn metrics_key(size_raw: i64, face: u8) -> u64 {
+    let su: u64 = if size_raw < 0i64 { 0u64 } else { size_raw.to_u64() }
+    (su << 8u64) | (face.to_u64() & 0xFFu64)
+}
+
+/// Per-scalar advance and per-style metric table measured from the live host.
+/// Missing entries fall back to the deterministic scalar model, so the table can start
+/// empty in headless use and be filled in as the host measures new scalars.
+pub struct MeasureTable {
+    widths: Map<u64, i64>
+    metrics: Map<u64, ui.tokens.RichFontMetrics>
+}
+
+pub fn MeasureTable.new() -> MeasureTable {
+    MeasureTable { widths: Map.new(), metrics: Map.new() }
+}
+
+pub fn MeasureTable.has_width(t: MeasureTable, size_raw: i64, face: u8, cp: u32) -> bool {
+    t.widths.contains(width_key(size_raw, face, cp))
+}
+
+pub fn MeasureTable.set_width(mut t: MeasureTable, size_raw: i64, face: u8, cp: u32, width_raw: i64) -> bool {
+    let k = width_key(size_raw, face, cp)
+    if t.widths.contains(k) { return false }
+    t.widths.insert(k, width_raw)
+    true
+}
+
+pub fn MeasureTable.has_metrics(t: MeasureTable, size_raw: i64, face: u8) -> bool {
+    t.metrics.contains(metrics_key(size_raw, face))
+}
+
+pub fn MeasureTable.set_metrics(mut t: MeasureTable, size_raw: i64, face: u8, m: ui.tokens.RichFontMetrics) -> bool {
+    let k = metrics_key(size_raw, face)
+    if t.metrics.contains(k) { return false }
+    t.metrics.insert(k, m)
+    true
+}
+
+impl ui.tokens.RichMeasurer for MeasureTable {
+    fn measure_text(t: MeasureTable, text: view str, style: ui.tokens.TextStyle) -> i64 {
+        let size_raw = style.size.raw
+        let face = measure_face(style)
+        let acc: i64 = 0
+        for cp in text.chars() {
+            let w: i64 = match t.widths.lookup(width_key(size_raw, face, cp)) {
+                .Some(found) => found
+                .None => scalar_advance(size_raw, cp)
+            }
+            acc = std.i64.saturating_add(acc, w)
+        }
+        acc
+    }
+
+    fn metrics(t: MeasureTable, style: ui.tokens.TextStyle) -> ui.tokens.RichFontMetrics {
+        let size_raw = style.size.raw
+        let face = measure_face(style)
+        match t.metrics.lookup(metrics_key(size_raw, face)) {
+            .Some(m) => m
+            .None => scalar_metrics(size_raw)
+        }
+    }
+}

@@ -193,7 +193,7 @@ test "multi line paste replaces selection" {
 
 test "preedit is stored and cleared by editing" {
     let e = ink.Editor.new("")
-    e.set_preedit("ni")
+    e.set_preedit("ni", 2u64)
     assert e.preedit == "ni"
     e.insert_text("你")
     assert e.preedit == ""

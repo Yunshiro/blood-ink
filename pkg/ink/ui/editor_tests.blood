@@ -21,7 +21,7 @@ priv fn noop_msg(_e: ink.ui.Event) -> Msg {
 
 priv fn draw(s: App, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(20.0) }, |mut v| {
-        ink.ui.view(mut v, "editor", s.st, ink.ui.Skin.dark(), WIDTH_RAW, noop_msg)
+        ink.ui.view(mut v, "editor", s.st, ink.ui.Skin.dark(), noop_msg)
     })
 }
 
@@ -52,13 +52,13 @@ priv fn sample_editor() -> ink.Editor {
     blocks.push(ink.Block { kind: .Code, runs: c_runs })
     let ed = ink.Editor.new_doc(ink.Doc { blocks })
     ed.set_selection(ink.Pos { block: 1, byte: 0 }, ink.Pos { block: 1, byte: 10 })
-    ed.set_preedit("ni")
+    ed.set_preedit("ni", 2u64)
     ed
 }
 
 test "editor widget paints a rich document headlessly" {
     let ed = sample_editor()
-    let app = App { st: ink.ui.State.new(move ed) }
+    let app = App { st: ink.ui.State.new(move ed, WIDTH_RAW) }
     let w = ui.Scene.open<Msg>(64, 400.0, 300.0)
     let sh = ui.FakeShell {}
     w.prefer(.Instant)
@@ -72,7 +72,7 @@ test "editor widget paints a rich document headlessly" {
 }
 
 test "editor widget paints empty and plain documents" {
-    let e0 = ink.ui.State.new(move ink.Editor.new(""))
+    let e0 = ink.ui.State.new(move ink.Editor.new(""), WIDTH_RAW)
     let app0 = App { st: e0 }
     let w = ui.Scene.open<Msg>(16, 400.0, 200.0)
     let sh = ui.FakeShell {}
@@ -81,7 +81,7 @@ test "editor widget paints empty and plain documents" {
     let r0 = w.rect_of(ui.Id.root().child("root").child("editor")) ?? ui.Rect.zero()
     assert r0.h >= 1.0
 
-    let e1 = ink.ui.State.new(move ink.Editor.new("hello world\nsecond line"))
+    let e1 = ink.ui.State.new(move ink.Editor.new("hello world\nsecond line"), WIDTH_RAW)
     let app1 = App { st: e1 }
     w.invalidate()
     let _ = w.step_with(app1, mut sh, ui.OutlineText {}, draw)
@@ -102,9 +102,8 @@ test "input_event translates pointer, key, text and IME events" {
     match move reply {
         .Send(m) => match m {
             .Ed { ev } => match ev {
-                .Down { x, y, shift, width } => {
+                .Down { x, y, shift } => {
                     assert x == 1.5 && y == 2.5 && shift
-                    assert width == 19200i64
                 }
                 _ => assert false
             }
@@ -136,8 +135,8 @@ test "input_event translates pointer, key, text and IME events" {
     let dragging = ink.ui.input_event(move ev3, true, to_msg)
     match move dragging {
         .Send(m) => match m {
-            .Ed { ev: .Move { x, y, width } } => {
-                assert x == 3.0 && y == 4.0 && width == 19200i64
+            .Ed { ev: .Move { x, y } } => {
+                assert x == 3.0 && y == 4.0
             }
             _ => assert false
         }
@@ -159,24 +158,24 @@ test "input_event translates pointer, key, text and IME events" {
 }
 
 test "apply_editing handles pointer click and drag selection" {
-    let st = ink.ui.State.new(move ink.Editor.new("hello world"))
+    let st = ink.ui.State.new(move ink.Editor.new("hello world"), WIDTH_RAW)
     // x = 38 pt, y = 5 pt maps to byte 5 (start of " world").
-    assert ink.ui.apply_editing(mut st, .Down { x: 38.0, y: 5.0, shift: false, width: WIDTH_RAW })
+    assert ink.ui.apply_editing(mut st, .Down { x: 38.0, y: 5.0, shift: false })
     assert st.editor.caret == ink.Pos { block: 0, byte: 5 }
     assert st.dragging
-    assert ink.ui.apply_editing(mut st, .Move { x: 78.0, y: 5.0, width: WIDTH_RAW })
+    assert ink.ui.apply_editing(mut st, .Move { x: 78.0, y: 5.0 })
     assert st.editor.anchor == ink.Pos { block: 0, byte: 5 }
     assert st.editor.caret.byte > 5u64
     assert st.editor.selected_text().starts_with(" ")
     let _ = ink.ui.apply_editing(mut st, .Up)
     assert !st.dragging
     // Moves without dragging are ignored.
-    let _ = ink.ui.apply_editing(mut st, .Move { x: 2.0, y: 5.0, width: WIDTH_RAW })
+    let _ = ink.ui.apply_editing(mut st, .Move { x: 2.0, y: 5.0 })
     assert st.editor.caret.byte > 5u64
 }
 
 test "apply_editing handles keyboard shortcuts and text events" {
-    let st = ink.ui.State.new(move ink.Editor.new("abc"))
+    let st = ink.ui.State.new(move ink.Editor.new("abc"), WIDTH_RAW)
     let cmd = ui.Mods { cmd: true }
     let shift = ui.Mods { shift: true }
     let none = ui.Mods {}
@@ -202,13 +201,79 @@ test "apply_editing handles keyboard shortcuts and text events" {
 }
 
 test "apply_editing handles IME composition and blur" {
-    let st = ink.ui.State.new(move ink.Editor.new("x"))
-    assert ink.ui.apply_editing(mut st, .Composing { text: "ni" })
+    let st = ink.ui.State.new(move ink.Editor.new("x"), WIDTH_RAW)
+    assert ink.ui.apply_editing(mut st, .Composing { text: "ni", caret: 2u64 })
     assert st.editor.preedit == "ni"
     assert ink.ui.apply_editing(mut st, .Text { text: "你" })
     assert st.editor.preedit == ""
     assert st.editor.plain_text() == "你x"
-    assert ink.ui.apply_editing(mut st, .Composing { text: "hao" })
+    assert ink.ui.apply_editing(mut st, .Composing { text: "hao", caret: 3u64 })
     assert ink.ui.apply_editing(mut st, .Blur)
     assert st.editor.preedit == ""
+}
+
+test "visual arrows and line edges use the cached layout" {
+    let st = ink.ui.State.new(move ink.Editor.new("abcd\nxy\nabcdef"), WIDTH_RAW)
+    st.editor.set_caret(ink.Pos { block: 0, byte: 2 }, false)
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Down, mods: ui.Mods {}, repeat: false })
+    assert st.editor.caret == ink.Pos { block: 1, byte: 2 }
+    assert st.editor.goal_x == 960i64
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Down, mods: ui.Mods {}, repeat: false })
+    assert st.editor.caret == ink.Pos { block: 2, byte: 2 }
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .End, mods: ui.Mods {}, repeat: false })
+    assert st.editor.caret.byte == 6u64
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Home, mods: ui.Mods {}, repeat: false })
+    assert st.editor.caret.byte == 0u64
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Up, mods: ui.Mods { cmd: true }, repeat: false })
+    assert st.editor.caret == ink.Pos { block: 0, byte: 0 }
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Down, mods: ui.Mods { cmd: true }, repeat: false })
+    assert st.editor.caret == ink.Pos { block: 2, byte: 6 }
+}
+
+test "state width changes trigger relayout" {
+    let st = ink.ui.State.new(move ink.Editor.new("alpha beta gamma delta"), 20000i64)
+    let h1 = st.layout_height()
+    assert h1 == 960i64
+    assert st.set_width(2400i64)
+    assert st.layout_height() > h1
+    assert st.width() == 2400i64
+    assert !st.set_width(2400i64)
+}
+
+test "IME cursor and preedit selection metrics" {
+    let st = ink.ui.State.new(move ink.Editor.new("ab"), WIDTH_RAW)
+    let cur0 = st.ime_cursor(10.0, 20.0)
+    let _ = cur0
+    let _ = ink.ui.apply_editing(mut st, .Composing { text: "你a", caret: 3u64 })
+    assert st.editor.preedit == "你a"
+    assert st.editor.preedit_caret == 3u64
+    let cur1 = st.ime_cursor(10.0, 20.0)
+    let _ = cur1
+    let _ = ink.ui.apply_editing(mut st, .Composing { text: "你a", caret: 99u64 })
+    assert st.editor.preedit_caret == 4u64
+    assert ink.ui.State.layout_height(st) == 960i64
+}
+
+test "input_event forwards composing caret" {
+    let ev = ui.InputEvent {
+        kind: .Composing { text: "ni", caret: 2u64 }
+        x: 0.0
+        y: 0.0
+        rect: ui.Rect.new(0.0, 0.0, 300.0, 200.0)
+        mods: ui.Mods {}
+        time_ns: 0u64
+    }
+    let reply = ink.ui.input_event(move ev, false, to_msg)
+    match move reply {
+        .Send(m) => match m {
+            .Ed { ev } => match ev {
+                .Composing { text, caret } => {
+                    assert text == "ni" && caret == 2u64
+                }
+                _ => assert false
+            }
+            .Noop => assert false
+        }
+        _ => assert false
+    }
 }

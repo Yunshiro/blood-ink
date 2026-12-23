@@ -42,25 +42,138 @@ pub fn Skin.light() -> Skin {
     }
 }
 
-/// Widget state owned by the host application.
+/// Widget state owned by the host application. Holds the editor, the cached layout
+/// for `width`, and host-measured glyph advances (empty until `remeasure` runs).
 pub struct State {
     pub editor: ink.Editor
     pub dragging: bool
+    width: i64
+    table: ink.MeasureTable
+    cache: ink.LayoutCache
 }
 
-pub fn State.new(move editor: ink.Editor) -> State {
-    State { editor, dragging: false }
+/// Build a state at `width_raw` (`Pt64` units) using fallback scalar metrics.
+pub fn State.new(move editor: ink.Editor, width_raw: i64) -> State {
+    let st = State {
+        editor
+        dragging: false
+        width: width_raw
+        table: ink.MeasureTable.new()
+        cache: ink.LayoutCache.new()
+    }
+    st.relayout()
+    st
+}
+
+/// Build a state and measure the document's scalars through the live host.
+pub fn State.new_hosted(move editor: ink.Editor, width_raw: i64, host: u64) -> State needs { ui.WindowHost } {
+    let st = State.new(move editor, width_raw)
+    let _ = st.remeasure(host)
+    st
+}
+
+priv fn State.relayout(mut st: State) {
+    st.cache.refresh(st.editor.doc, st.width, ink.LayoutOptions.default(), st.table)
+}
+
+/// Change the content width in `Pt64` units; returns true when a relayout ran.
+pub fn State.set_width(mut st: State, width_raw: i64) -> bool {
+    if st.width == width_raw { return false }
+    st.width = width_raw
+    st.relayout()
+    true
+}
+
+pub fn State.width(st: State) -> i64 {
+    st.width
+}
+
+pub fn State.layout_height(st: State) -> i64 {
+    st.cache.layout.height
+}
+
+/// Caret geometry in editor-local `Pt64` coordinates.
+pub fn State.caret_box(st: State) -> ink.CaretBox {
+    ink.caret_box_with(st.cache.layout, st.editor.doc, st.editor.caret, st.table)
+}
+
+/// Measure every scalar and style metric in `doc` that the table does not know yet
+/// through `ui.WindowHost`, then invalidate and rebuild the layout when anything was added.
+pub fn State.remeasure(mut st: State, host: u64) -> bool needs { ui.WindowHost } {
+    if host == 0u64 { return false }
+    let changed = measure_doc(mut st.table, st.editor.doc, ink.LayoutOptions.default(), host)
+    if changed {
+        st.cache.reset()
+        st.relayout()
+    }
+    changed
+}
+
+priv fn measure_doc(mut t: ink.MeasureTable, doc: ink.Doc, options: ink.LayoutOptions, host: u64) -> bool needs { ui.WindowHost } {
+    let changed = false
+    for b in doc.blocks {
+        for r in b.runs {
+            if r.text.is_empty() { continue }
+            let style = ink.style_for(options, b.kind, r.marks)
+            let size_raw = style.size.raw
+            let face = ink.measure_face(style)
+            let size_pt = size_raw.to_f32() / 64.0
+            if !t.has_metrics(size_raw, face) {
+                let slots: [f32; 4] = [0.0; 4]
+                let got = ui.WindowHost.font_metrics(host, size_pt, face.to_u64(), mut slots)
+                if got == 4u64 {
+                    let a = slots[0u64]
+                    let d = slots[1u64]
+                    let lead = slots[2u64]
+                    let cap = slots[3u64]
+                    if std.f32.is_finite(a) && a > 0.0 && std.f32.is_finite(d) && d >= 0.0 {
+                        let lead2: f32 = if std.f32.is_finite(lead) && lead >= 0.0 { lead } else { 0.0 }
+                        let cap2: f32 = if std.f32.is_finite(cap) && cap > 0.0 { cap } else { a * 0.7 }
+                        let fm = ui.tokens.RichFontMetrics {
+                            ascent: (a * 64.0).to_i64()
+                            descent: (d * 64.0).to_i64()
+                            leading: (lead2 * 64.0).to_i64()
+                            cap_height: (cap2 * 64.0).to_i64()
+                            x_height: (cap2 * 0.8 * 64.0).to_i64()
+                        }
+                        if t.set_metrics(size_raw, face, fm) { changed = true }
+                    }
+                }
+            }
+            let text = r.text
+            let len = text.len()
+            let i: u64 = 0
+            while i < len {
+                let d = std.text.decode_char_bounded(text, i, len)
+                let n = d.len
+                if n == 0u64 { break }
+                let cp = d.c
+                if !t.has_width(size_raw, face, cp) {
+                    let sub: view str = text[i..i + n]
+                    let bytes = std.bytes.of_str(sub)
+                    let view_bytes: [u8] = bytes.view_of()
+                    let empty: [u8] = view_bytes[0u64..0u64]
+                    let w = ui.WindowHost.measure_text(host, view_bytes, size_pt, face.to_u64(), empty)
+                    if std.f32.is_finite(w) && w > 0.0 {
+                        if t.set_width(size_raw, face, cp, (w * 64.0).to_i64()) { changed = true }
+                    }
+                }
+                i += n
+            }
+        }
+    }
+    changed
 }
 
 /// Semantic input messages emitted by `view` and consumed by `apply`.
 pub enum Event {
-    Down { x: f32, y: f32, shift: bool, width: i64 }
-    Move { x: f32, y: f32, width: i64 }
+    Down { x: f32, y: f32, shift: bool }
+    Move { x: f32, y: f32 }
     Up
     Cancel
     Key { key: ui.KeyIn, mods: ui.Mods, repeat: bool }
     Text { text: str }
-    Composing { text: str }
+    Composing { text: str, caret: u64 }
     Focus
     Blur
 }
@@ -73,10 +186,6 @@ priv fn to_raw(pt: f32) -> i64 {
     (pt * 64.0).to_i64()
 }
 
-priv fn raw_width(rect: ui.Rect) -> i64 {
-    to_raw(rect.w)
-}
-
 /// The event sent to your `Msg` for further routing. Non-left presses, the wheel,
 /// hover moves when not dragging, and unknown kinds pass through to `ui`.
 pub fn input_event<Msg>(move e: ui.InputEvent, dragging: bool, to_msg: fn(Event) -> Msg) -> ui.Reply<Msg> {
@@ -86,14 +195,14 @@ pub fn input_event<Msg>(move e: ui.InputEvent, dragging: bool, to_msg: fn(Event)
     match e.kind {
         .Down { button, clicks } => {
             if button is ui.Button.Left && clicks >= 1u32 {
-                .Send(to_msg(.Down { x, y, shift: mods.shift, width: raw_width(e.rect) }))
+                .Send(to_msg(.Down { x, y, shift: mods.shift }))
             } else {
                 .Pass
             }
         }
         .Move => {
             if dragging {
-                .Send(to_msg(.Move { x, y, width: raw_width(e.rect) }))
+                .Send(to_msg(.Move { x, y }))
             } else {
                 .Pass
             }
@@ -102,26 +211,23 @@ pub fn input_event<Msg>(move e: ui.InputEvent, dragging: bool, to_msg: fn(Event)
         .Cancel => .Send(to_msg(.Cancel)),
         .Key { key, repeat } => .Send(to_msg(.Key { key, mods, repeat })),
         .Text { text } => .Send(to_msg(.Text { text })),
-        .Composing { text, .. } => .Send(to_msg(.Composing { text })),
+        .Composing { text, caret } => .Send(to_msg(.Composing { text, caret })),
         .Focus => .Send(to_msg(.Focus)),
         .Blur => .Send(to_msg(.Blur)),
         _ => .Pass,
     }
 }
 
-/// Paint the editor inside a scrollable host view. `width_raw` is the content width
-/// in `Pt64` units and must match the node width the host gives the widget.
+/// Paint the editor inside a scrollable host view. The painted height comes from the
+/// state's cached layout; call `State.set_width` when the host's content width changes.
 pub fn view<Msg>(
     mut v: ui.View<Msg>,
     key: str,
     st: State,
     skin: Skin,
-    width_raw: i64,
     to_msg: fn(Event) -> Msg,
 ) {
-    let options = ink.LayoutOptions.default()
-    let lay = ink.layout_doc(st.editor.doc, width_raw, options)
-    let h_pt = to_pt(lay.height)
+    let h_pt = to_pt(st.cache.layout.height)
     let root_st = v.style(ui.Style { bg: .Some(skin.bg) })
     let dragging = st.dragging
     v.stack(key, ui.Box {
@@ -129,15 +235,17 @@ pub fn view<Msg>(
         h: .Fixed(if h_pt < 1.0 { 1.0 } else { h_pt })
         style: root_st
     }, |mut v| {
-        paint_all(mut v, st.editor, lay, skin, width_raw)
+        paint_all(mut v, st, skin)
         v.spacer("hit", .Fill, .Fill)
     })
     v.on_input({ move e => ink.ui.input_event(move e, dragging, to_msg) })
 }
 
-priv fn paint_all<Msg>(mut v: ui.View<Msg>, ed: ink.Editor, lay: ink.Layout, skin: Skin, width_raw: i64) {
+priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
+    let ed = st.editor
     let doc = ed.doc
-    let meas = ink.ScalarMeasurer {}
+    let lay = st.cache.layout
+    let meas = st.table
     let options = lay.options
     // Block backgrounds, quote bars and list markers.
     let num: u64 = 0
@@ -146,7 +254,7 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, ed: ink.Editor, lay: ink.Layout, ski
         let bb = lay.blocks[bi]
         if b.kind is .Code {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(0.0, to_pt(bb.top), to_pt(width_raw), to_pt(bb.height))
+                at: ui.Rect.new(0.0, to_pt(bb.top), to_pt(st.width), to_pt(bb.height))
                 fill: skin.code_bg
                 radius: 6.0
             })
@@ -229,7 +337,7 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, ed: ink.Editor, lay: ink.Layout, ski
             }
         }
     }
-    // Inline code backgrounds and decorations under runs.
+    // Inline code backgrounds.
     for i in 0..lay.runs.len() {
         let rb = lay.runs[i]
         if rb.marks.code {
@@ -240,7 +348,7 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, ed: ink.Editor, lay: ink.Layout, ski
             })
         }
     }
-    // Run text.
+    // Run text and decorations.
     for i in 0..lay.runs.len() {
         let rb = lay.runs[i]
         let li = rb.line.to_u64()
@@ -281,7 +389,7 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, ed: ink.Editor, lay: ink.Layout, ski
         }
     }
     // Caret.
-    let cb = ink.caret_box_with(lay, ed.doc, ed.caret, meas)
+    let cb = ink.caret_box_with(lay, doc, ed.caret, meas)
     let _ = v.paint_rect(ui.PaintRect {
         at: ui.Rect.new(to_pt(cb.x), to_pt(cb.y), 1.5, to_pt(cb.h))
         fill: skin.caret
@@ -303,21 +411,63 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, ed: ink.Editor, lay: ink.Layout, ski
     }
 }
 
-/// Apply one semantic event without clipboard access. Returns true when the
-/// document or selection changed. Clipboard shortcuts are handled by `apply`.
+priv fn utf16_units_upto(text: str, upto: u64) -> u32 {
+    let lim = if upto > text.len() { text.len() } else { upto }
+    let units: u32 = 0u32
+    let i: u64 = 0u64
+    while i < lim {
+        let d = std.text.decode_char_bounded(text, i, lim)
+        if d.len == 0u64 { break }
+        units += if d.c > 0xFFFFu32 { 2u32 } else { 1u32 }
+        i += d.len
+    }
+    units
+}
+
+/// IME candidate-window cursor for this editor placed at `(origin_x, origin_y)` in window
+/// points. Pass the editor node's top-left point from `ui.Scene.rect_of` or your layout.
+pub fn State.ime_cursor(st: State, origin_x: f32, origin_y: f32) -> ui.ImeCursor {
+    let cb = st.caret_box()
+    let unit = utf16_units_upto(st.editor.preedit, st.editor.preedit_caret)
+    ui.ImeCursor.at(ui.Rect.new(origin_x + to_pt(cb.x), origin_y + to_pt(cb.y), 1.5, to_pt(cb.h)), unit, unit)
+}
+
+/// Push `ime_cursor` to the live host. Returns false when `host == 0`.
+pub fn State.sync_ime_cursor(st: State, host: u64, origin_x: f32, origin_y: f32) -> bool needs { ui.WindowHost } {
+    if host == 0u64 { return false }
+    let one: [ui.ImeCursor; 1] = [st.ime_cursor(origin_x, origin_y)]
+    ui.WindowHost.set_ime_cursor(host, one) != 0u64
+}
+
+/// Detach the IME candidate window from this editor (call on blur).
+pub fn clear_ime_cursor(host: u64) needs { ui.WindowHost } {
+    if host == 0u64 { return }
+    let one: [ui.ImeCursor; 1] = [ui.ImeCursor.inactive()]
+    let _ = ui.WindowHost.set_ime_cursor(host, one)
+}
+
+/// Apply one semantic event without clipboard access. Returns true when the document
+/// or selection changed. Clipboard shortcuts are handled by `apply`.
 pub fn apply_editing(mut st: State, event: Event) -> bool {
+    let before = st.editor.rev
+    let changed = apply_event(mut st, event)
+    if st.editor.rev != before {
+        st.relayout()
+    }
+    changed
+}
+
+priv fn apply_event(mut st: State, event: Event) -> bool {
     match event {
-        .Down { x, y, shift, width } => {
-            let lay = ink.layout_doc(st.editor.doc, width, ink.LayoutOptions.default())
-            let p = ink.hit_test_doc(lay, st.editor.doc, to_raw(x), to_raw(y))
+        .Down { x, y, shift } => {
+            let p = ink.hit_test_with(st.cache.layout, st.editor.doc, to_raw(x), to_raw(y), st.table)
             st.editor.set_caret(p, shift)
             st.dragging = true
             true
         }
-        .Move { x, y, width } => {
+        .Move { x, y } => {
             if !st.dragging { return false }
-            let lay = ink.layout_doc(st.editor.doc, width, ink.LayoutOptions.default())
-            let p = ink.hit_test_doc(lay, st.editor.doc, to_raw(x), to_raw(y))
+            let p = ink.hit_test_with(st.cache.layout, st.editor.doc, to_raw(x), to_raw(y), st.table)
             st.editor.set_caret(p, true)
             true
         }
@@ -331,8 +481,8 @@ pub fn apply_editing(mut st: State, event: Event) -> bool {
             st.editor.clear_preedit()
             st.editor.insert_text(text)
         }
-        .Composing { text } => {
-            st.editor.set_preedit(text)
+        .Composing { text, caret } => {
+            st.editor.set_preedit(text, caret)
             true
         }
         .Focus => false,
@@ -370,39 +520,46 @@ priv fn read_clipboard(host: u64) -> str needs { ui.WindowHost } {
     std.text.from_utf8_slice(dst[0u64..n]) ?? ""
 }
 
-/// Apply one semantic event including clipboard shortcuts. Needs a live host handle;
-/// pass `0` in headless contexts (clipboard reads and writes are then skipped).
-pub fn apply(mut st: State, event: Event, host: u64) -> bool needs { ui.WindowHost } {
-    match event {
-        .Key { key, mods, repeat } => {
-            let lower: u32 = match key {
-                .Char { ch } => if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
-                _ => 0u32
-            }
-            if mods.cmd {
-                if lower == 99u32 {
-                    copy_selection(st, host)
-                    return false
-                }
-                if lower == 120u32 { return cut_selection(mut st, host) }
-                if lower == 118u32 {
-                    let clip = read_clipboard(host)
-                    if clip.is_empty() { return false }
-                    return st.editor.insert_text(clip)
-                }
-            }
-            apply_editing(mut st, .Key { key, mods, repeat })
-        }
-        other => apply_editing(mut st, other)
-    }
-}
-
-priv fn apply_key_editing(mut st: State, key: ui.KeyIn, mods: ui.Mods) -> bool {
-    let lower: u32 = match key {
+priv fn letter_lower(key: ui.KeyIn) -> u32 {
+    match key {
         .Char { ch } => if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
         _ => 0u32
     }
-    if mods.cmd {
+}
+
+/// Apply one semantic event including clipboard shortcuts. Needs a live host handle;
+/// pass `0` in headless contexts (clipboard reads and writes are then skipped).
+pub fn apply(mut st: State, event: Event, host: u64) -> bool needs { ui.WindowHost } {
+    let before = st.editor.rev
+    let changed = match event {
+        .Key { key, mods, repeat } => {
+            let lower = letter_lower(key)
+            if mods.cmd && lower == 99u32 {
+                copy_selection(st, host)
+                false
+            } else if mods.cmd && lower == 120u32 {
+                cut_selection(mut st, host)
+            } else if mods.cmd && lower == 118u32 {
+                let clip = read_clipboard(host)
+                if clip.is_empty() { false } else { st.editor.insert_text(clip) }
+            } else {
+                apply_event(mut st, .Key { key, mods, repeat })
+            }
+        }
+        other => apply_event(mut st, other)
+    }
+    if st.editor.rev != before {
+        st.relayout()
+    }
+    if host != 0u64 {
+        let _ = st.remeasure(host)
+    }
+    changed
+}
+
+priv fn apply_key_editing(mut st: State, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let lower = letter_lower(key)
+    if mods.cmd && lower != 0u32 {
         if lower == 97u32 {
             st.editor.select_all()
             return true
@@ -433,29 +590,57 @@ priv fn apply_key_editing(mut st: State, key: ui.KeyIn, mods: ui.Mods) -> bool {
             }
         }
         .Left => {
-            let motion: ink.Motion = if mods.opt { .WordLeft } else { .Left }
+            let motion: ink.Motion = if mods.cmd {
+                .DocStart
+            } else if mods.opt {
+                .WordLeft
+            } else {
+                .Left
+            }
             st.editor.move_caret(motion, mods.shift)
             true
         }
         .Right => {
-            let motion: ink.Motion = if mods.opt { .WordRight } else { .Right }
+            let motion: ink.Motion = if mods.cmd {
+                .DocEnd
+            } else if mods.opt {
+                .WordRight
+            } else {
+                .Right
+            }
             st.editor.move_caret(motion, mods.shift)
             true
         }
         .Up => {
-            st.editor.move_caret(.Up, mods.shift)
+            if mods.cmd {
+                st.editor.move_caret(.DocStart, mods.shift)
+            } else {
+                st.editor.move_visual(st.cache.layout, st.table, .Up, mods.shift)
+            }
             true
         }
         .Down => {
-            st.editor.move_caret(.Down, mods.shift)
+            if mods.cmd {
+                st.editor.move_caret(.DocEnd, mods.shift)
+            } else {
+                st.editor.move_visual(st.cache.layout, st.table, .Down, mods.shift)
+            }
             true
         }
         .Home => {
-            st.editor.move_caret(.Home, mods.shift)
+            if mods.cmd {
+                st.editor.move_caret(.DocStart, mods.shift)
+            } else {
+                st.editor.move_visual(st.cache.layout, st.table, .Home, mods.shift)
+            }
             true
         }
         .End => {
-            st.editor.move_caret(.End, mods.shift)
+            if mods.cmd {
+                st.editor.move_caret(.DocEnd, mods.shift)
+            } else {
+                st.editor.move_visual(st.cache.layout, st.table, .End, mods.shift)
+            }
             true
         }
         _ => false

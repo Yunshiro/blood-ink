@@ -33,6 +33,9 @@ pub struct Editor {
     pub redo_stack: Vec<Snapshot>
     pub history_limit: u64
     pub preedit: str
+    pub preedit_caret: u64
+    pub goal_x: i64
+    pub has_goal_x: bool
 }
 
 pub fn Editor.new(text: str) -> Editor {
@@ -51,6 +54,9 @@ pub fn Editor.new_doc(doc: Doc) -> Editor {
         redo_stack: []
         history_limit: 128
         preedit: ""
+        preedit_caret: 0u64
+        goal_x: 0i64
+        has_goal_x: false
     }
 }
 
@@ -108,6 +114,8 @@ priv fn Editor.after_change(mut e: Editor) {
     e.pending = Marks.none()
     e.has_pending = false
     e.preedit = ""
+    e.preedit_caret = 0u64
+    e.has_goal_x = false
     let c = e.doc.clamp_selection(Selection { anchor: e.anchor, caret: e.caret })
     e.anchor = c.anchor
     e.caret = c.caret
@@ -125,6 +133,8 @@ pub fn Editor.set_caret(mut e: Editor, pos: Pos, extend: bool) {
     e.pending = Marks.none()
     e.has_pending = false
     e.preedit = ""
+    e.preedit_caret = 0u64
+    e.has_goal_x = false
 }
 
 pub fn Editor.set_selection(mut e: Editor, anchor: Pos, caret: Pos) {
@@ -133,6 +143,8 @@ pub fn Editor.set_selection(mut e: Editor, anchor: Pos, caret: Pos) {
     e.pending = Marks.none()
     e.has_pending = false
     e.preedit = ""
+    e.preedit_caret = 0u64
+    e.has_goal_x = false
 }
 
 pub fn Editor.select_all(mut e: Editor) {
@@ -141,14 +153,20 @@ pub fn Editor.select_all(mut e: Editor) {
     e.caret = Pos { block: last, byte: e.doc.block_len(last) }
     e.has_pending = false
     e.preedit = ""
+    e.preedit_caret = 0u64
+    e.has_goal_x = false
 }
 
-pub fn Editor.set_preedit(mut e: Editor, text: str) {
+pub fn Editor.set_preedit(mut e: Editor, text: str, caret: u64) {
     e.preedit = text.clone()
+    let lim = if caret > text.len() { text.len() } else { caret }
+    e.preedit_caret = text.floor_char_boundary(lim)
 }
 
 pub fn Editor.clear_preedit(mut e: Editor) {
     e.preedit = ""
+    e.preedit_caret = 0u64
+    e.has_goal_x = false
 }
 
 priv fn Editor.delete_selection_raw(mut e: Editor) -> bool {
@@ -279,6 +297,8 @@ pub fn Editor.undo(mut e: Editor) -> bool {
     e.pending = Marks.none()
     e.has_pending = false
     e.preedit = ""
+    e.preedit_caret = 0u64
+    e.has_goal_x = false
     true
 }
 
@@ -292,6 +312,8 @@ pub fn Editor.redo(mut e: Editor) -> bool {
     e.pending = Marks.none()
     e.has_pending = false
     e.preedit = ""
+    e.preedit_caret = 0u64
+    e.has_goal_x = false
     true
 }
 
@@ -363,4 +385,104 @@ pub fn Editor.move_caret(mut e: Editor, motion: Motion, extend: bool) {
         }
     }
     e.set_caret(target, extend)
+}
+
+priv fn Editor.set_visual_pos(mut e: Editor, pos: Pos, extend: bool, keep_goal: bool, goal: i64) {
+    let p = e.doc.clamp_pos(pos)
+    if extend {
+        e.caret = p
+    } else {
+        e.anchor = p
+        e.caret = p
+    }
+    e.pending = Marks.none()
+    e.has_pending = false
+    e.preedit = ""
+    e.preedit_caret = 0u64
+    if keep_goal {
+        e.goal_x = goal
+        e.has_goal_x = true
+    } else {
+        e.has_goal_x = false
+    }
+}
+
+priv fn doc_end_pos(d: Doc) -> Pos {
+    let last = if d.blocks.is_empty() { 0 } else { d.blocks.len() - 1 }
+    Pos { block: last, byte: d.block_len(last) }
+}
+
+priv fn Editor.move_vertical<M: ui.tokens.RichMeasurer>(
+    mut e: Editor,
+    layout: Layout,
+    m: M,
+    up: bool,
+    extend: bool,
+) {
+    let n = layout.lines.len()
+    if n == 0u64 { return }
+    let cb = caret_box_with(layout, e.doc, e.caret, m)
+    let cur_li = cb.line.to_u64()
+    let goal: i64 = if e.has_goal_x { e.goal_x } else { cb.x }
+    if up {
+        if cur_li == 0u64 {
+            e.set_visual_pos(Pos { block: 0, byte: 0 }, extend, false, goal)
+            return
+        }
+    } else {
+        if cur_li + 1u64 >= n {
+            e.set_visual_pos(doc_end_pos(e.doc), extend, false, goal)
+            return
+        }
+    }
+    let target_li: u64 = if up { cur_li - 1u64 } else { cur_li + 1u64 }
+    let ln = layout.lines[target_li]
+    let probe_y: i64 = ln.y + (if ln.h > 0i64 { ln.h / 2i64 } else { 1i64 })
+    let pos = hit_test_with(layout, e.doc, goal, probe_y, m)
+    e.set_visual_pos(pos, extend, true, goal)
+}
+
+priv fn Editor.move_line_edge<M: ui.tokens.RichMeasurer>(
+    mut e: Editor,
+    layout: Layout,
+    m: M,
+    home: bool,
+    extend: bool,
+) {
+    if layout.lines.is_empty() {
+        if home {
+            e.set_visual_pos(Pos { block: 0, byte: 0 }, extend, false, 0i64)
+        } else {
+            e.set_visual_pos(doc_end_pos(e.doc), extend, false, 0i64)
+        }
+        return
+    }
+    let cb = caret_box_with(layout, e.doc, e.caret, m)
+    let li = cb.line.to_u64()
+    if li >= layout.lines.len() {
+        e.set_visual_pos(doc_end_pos(e.doc), extend, false, 0i64)
+        return
+    }
+    let ln = layout.lines[li]
+    let byte: u64 = if home { ln.byte_start.to_u64() } else { ln.byte_end.to_u64() }
+    e.set_visual_pos(Pos { block: ln.block.to_u64(), byte }, extend, false, 0i64)
+}
+
+/// Move by visual lines and wrapped-line edges using the caller's layout and measurer.
+/// Up/Down preserve the caret's x position across short lines until a horizontal move,
+/// click, or edit clears it. Other motions delegate to `move_caret`.
+pub fn Editor.move_visual<M: ui.tokens.RichMeasurer>(
+    mut e: Editor,
+    layout: Layout,
+    m: M,
+    motion: Motion,
+    extend: bool,
+) {
+    match motion {
+        .Up => e.move_vertical(layout, m, true, extend),
+        .Down => e.move_vertical(layout, m, false, extend),
+        .Home => e.move_line_edge(layout, m, true, extend),
+        .End => e.move_line_edge(layout, m, false, extend),
+        _ => e.move_caret(motion, extend),
+    }
 }
