@@ -57,9 +57,9 @@ Publish this repository to Git and tag a release (see below). Then either add pa
 the CLI:
 
 ```sh
-blood pkg add github:OWNER/blood-ink@v0.1.0 --path pkg/ink
-blood pkg add github:OWNER/blood-ink@v0.1.0 --path pkg/ink/markdown --name ink.markdown
-blood pkg add github:OWNER/blood-ink@v0.1.0 --path pkg/ink/ui --name ink.ui
+blood pkg add github:Yunshiro/blood-ink@v0.1.0 --path pkg/ink
+blood pkg add github:Yunshiro/blood-ink@v0.1.0 --path pkg/ink/markdown --name ink.markdown
+blood pkg add github:Yunshiro/blood-ink@v0.1.0 --path pkg/ink/ui --name ink.ui
 blood pkg lock
 ```
 
@@ -74,9 +74,9 @@ Package {
     name: "notes"
     entry: "notes.main"
     deps: [
-        Dep { name: "ink", source: .Git { url: "https://github.com/OWNER/blood-ink.git", tag: "v0.1.0", path: "pkg/ink" } }
-        Dep { name: "ink.markdown", source: .Git { url: "https://github.com/OWNER/blood-ink.git", tag: "v0.1.0", path: "pkg/ink/markdown" } }
-        Dep { name: "ink.ui", source: .Git { url: "https://github.com/OWNER/blood-ink.git", tag: "v0.1.0", path: "pkg/ink/ui" } }
+        Dep { name: "ink", source: .Git { url: "https://github.com/Yunshiro/blood-ink.git", tag: "v0.1.0", path: "pkg/ink" } }
+        Dep { name: "ink.markdown", source: .Git { url: "https://github.com/Yunshiro/blood-ink.git", tag: "v0.1.0", path: "pkg/ink/markdown" } }
+        Dep { name: "ink.ui", source: .Git { url: "https://github.com/Yunshiro/blood-ink.git", tag: "v0.1.0", path: "pkg/ink/ui" } }
     ]
     grants: [
         Grant { via: ["ink.ui", "ui"], allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
