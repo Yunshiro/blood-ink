@@ -6,6 +6,7 @@ released as a plain Git repository (no central registry).
 ```text
 pkg/ink/            ink            pure core: document model, edits, layout cache, measurement
 pkg/ink/markdown/   ink.markdown   Markdown <-> Document adapter
+pkg/ink/html/       ink.html       HTML <-> Document adapter
 pkg/ink/ui/         ink.ui         native pkg/ui widget, input binding and IME helper
 ```
 
@@ -16,21 +17,35 @@ pkg/ink/ui/         ink.ui         native pkg/ui widget, input binding and IME h
   `ui.WindowHost` for the clipboard and IME candidate window. It has no dependency on any
   application shell, theme or storage layer.
 - **`ink.markdown`** converts between Markdown and `ink.Doc`. Markdown is an adapter, not
-  the document model.
+  the document model. **`ink.html`** does the same for HTML.
 
-## Status: `v0.2.0`
+## Status: `v0.3.0`
 
 Working today:
 
-- Block model: paragraph, heading, quote, bullet list, numbered list, code block.
-- Inline marks: bold, italic, underline, strike, inline code. Marks can span blocks;
-  selection and edits split runs as needed, and identical adjacent runs merge.
+- Block model: paragraph, heading, quote, bullet list, numbered list, task-list items
+  (`Block.checked`), nested lists (`Block.indent`, 0..15), code blocks, horizontal rules,
+  image blocks (`Block.url`) and math blocks.
+- Inline marks: bold, italic, underline, strike, inline code, inline math; runs also carry
+  a link target (`Run.link`). Marks can span blocks; selection and edits split runs as
+  needed, and identical adjacent runs merge.
 - Edits: insert (including multi-line paste), delete selection, backspace/forward delete
-  across blocks, newline splits blocks, UTF-8 scalar-boundary caret steps.
-- Undo/redo with a configurable snapshot limit, caret motions by scalar/word/block,
-  shift selection, select all, plain-text cut/copy/paste.
+  across blocks and by word, newline splits blocks, UTF-8 scalar-boundary caret steps;
+  Tab/Shift+Tab indent/outdent list items, Enter continues a list (an empty nested item
+  outdents; an empty top-level item returns to paragraph), and Cmd/Ctrl+Enter toggles a
+  task checkbox.
+- Undo/redo with a configurable snapshot limit and grouped edits (`Editor.begin_edit` /
+  `end_edit`), caret motions by scalar/word/block, shift selection, select all.
+- Links: `Editor.set_link` / `clear_link`, `Doc.link_at`, `State.link_at`, Markdown
+  `[text](url)` and HTML `<a href>`; rendered with accent color and underline.
+- Find/replace: `Doc.find_from`, `Editor.find_next`, `replace_next`, `replace_all`;
+  simple spellcheck via `Doc.misspelled_words(dictionary)`.
+- Rich clipboard: selection HTML (`State.selection_html`), `State.paste_html`, and
+  internal copy/cut/paste preserving marks, links and block kinds; plain-text host
+  clipboard fallback when the host clipboard does not match the copied text.
 - Layout via `ui.tokens.rich_text.layout_rich`: wrapping, block spacing, list/quote
-  indentation, hit testing and caret geometry.
+  indentation, hit testing and caret geometry; rule/image/math blocks render with
+  placeholder styling.
 - **Incremental layout cache** (`ink.LayoutCache`): `State` keeps the layout for the current
   document and width; unchanged blocks keep their measured geometry by content hash, and
   `view` paints the cached layout without laying out every frame.
@@ -45,40 +60,54 @@ Working today:
 - **IME support**: `Event.Composing` carries the IME caret byte offset; `Editor.set_preedit`
   stores preedit text plus caret; `State.ime_cursor` / `sync_ime_cursor` / `clear_ime_cursor`
   place the host candidate window using the cached caret geometry and UTF-16 preedit offset.
-- `ink.markdown`: paragraphs, ATX headings, quotes, bullet/numbered lists, fenced code,
-  bold/italic/bold+italic/strike/code inline marks, backslash escapes; round-trips cleanly.
+- `ink.markdown`: paragraphs, ATX headings, quotes, nested bullet/numbered lists, task
+  list items (`- [ ]` / `- [x]`), fenced code, rules (`---`), images (`![alt](src)`),
+  inline/block math (`$x$`, `$$...$$`), links, bold/italic/bold+italic/strike/code inline
+  marks, backslash escapes; round-trips cleanly.
+- `ink.html`: paragraphs, headings, blockquotes, nested `<ul>`/`<ol>` lists, task-list
+  checkboxes, `<pre><code>`, `<hr>`, `<img>`, math spans/divs, links and inline
+  `strong`/`em`/`u`/`s`/`code` marks; round-trips cleanly.
+- **Theme and font tokens**: `ink.ui.Skin.from_theme(ui.Theme)` derives a skin from the
+  host palette; `ink.FontFaces` lets core measurement and painting target custom host face
+  slots (`MeasureTable.with_faces`, `State.new_fonted`, `Skin.with_fonts`).
 - `ink.ui`: headless-tested editor widget with selection highlight, caret, list markers,
-  quote bars, code backgrounds, underline/strike decorations, preedit display, pointer
-  click/drag selection, keyboard shortcuts (⌘/Ctrl+A/B/I/U/C/X/V/Z/Shift+Z/Y, arrows with
-  Shift/Option/Cmd, Home/End, Backspace/Delete, Enter, Tab, Escape), and IME composition
-  events.
+  quote bars, code backgrounds, underline/strike/link decorations, preedit display, pointer
+  click/drag, double-click word and triple-click block selection, keyboard shortcuts
+  (⌘/Ctrl+A/B/I/U/C/X/V/Z/Shift+Z/Y, arrows with Shift/Option/Cmd, Home/End,
+  Backspace/Delete, Enter, Tab, Escape), `read_only` / `placeholder`,
+  `State.scroll_caret_into_view`, `State.revision`, `State.accessibility_text`, and IME
+  composition events.
 
 Not implemented yet (known gaps):
 
-- Tables, images, links, horizontal rules, task lists, math atoms; lists are flat.
-- Rich clipboard (HTML / fragment copy and paste); clipboard is plain text only.
-- Host measurement sums per-scalar advances (no inter-scalar kerning/shaping), and the app
-  must call `State.new_hosted` or `State.remeasure(mut state, host)` (and pass the live host
-  handle to `apply`) for it to take effect.
+- Tables, multi-pane shared documents/collaboration, RTF/JSON export.
+- Image blocks are placeholders (no decoding/GPU upload); math is monospace text (no TeX
+  layout); links are stored/styled/looked up, but the host opens the URL.
+- Host measurement is still per-scalar (no kerning/ligature shaping) and the fallback only
+  approximates combining marks/ZWJ clusters; the app must call `State.new_hosted` or
+  `State.remeasure(mut state, host)` and pass the live host handle to `apply`.
 - Italic is not visually slanted in the widget (the `ui.PaintText` face has no italic slot).
-- Double/triple-click word/line selection, auto-scroll while dragging, internal scrolling,
-  and accessibility descriptions. Call `State.set_width` when the host content width changes.
-- Multi-pane shared documents, collaboration, find/replace, spellcheck.
-- Markdown adapter drops underline marks and ignores nested lists/tables by design.
+- Auto-scroll while dragging and internal scrolling are not handled by the widget
+  (use `scroll_caret_into_view` with the host's scroll container).
+- Spellcheck is a headless word-finding helper (no underlines/UI); accessibility exposes
+  plain text and revision only.
+- Markdown drops underline marks and ignores tables; HTML is a small lowercase-tag subset
+  rather than a full HTML5 parser or sanitizer.
 
 ## Using it in a project
 
 Add packages with the CLI:
 
 ```sh
-blood pkg add github:Yunshiro/blood-ink@v0.2.0 --path pkg/ink
-blood pkg add github:Yunshiro/blood-ink@v0.2.0 --path pkg/ink/markdown --name ink.markdown
-blood pkg add github:Yunshiro/blood-ink@v0.2.0 --path pkg/ink/ui --name ink.ui
+blood pkg add github:Yunshiro/blood-ink@v0.3.0 --path pkg/ink
+blood pkg add github:Yunshiro/blood-ink@v0.3.0 --path pkg/ink/markdown --name ink.markdown
+blood pkg add github:Yunshiro/blood-ink@v0.3.0 --path pkg/ink/html --name ink.html
+blood pkg add github:Yunshiro/blood-ink@v0.3.0 --path pkg/ink/ui --name ink.ui
 blood pkg lock
 ```
 
 Nested packages need `--name` because the folder basename differs from the package name.
-For a non-GitHub host use the full `https://...` URL with `--tag v0.2.0` (`@ref` shorthand is
+For a non-GitHub host use the full `https://...` URL with `--tag v0.3.0` (`@ref` shorthand is
 only for `github:owner/repo@ref`).
 
 Or write the manifest entries yourself (the grant is what the UI package needs to reach `ui`):
@@ -88,9 +117,10 @@ Package {
     name: "notes"
     entry: "notes.main"
     deps: [
-        Dep { name: "ink", source: .Git { url: "https://github.com/Yunshiro/blood-ink.git", tag: "v0.2.0", path: "pkg/ink" } }
-        Dep { name: "ink.markdown", source: .Git { url: "https://github.com/Yunshiro/blood-ink.git", tag: "v0.2.0", path: "pkg/ink/markdown" } }
-        Dep { name: "ink.ui", source: .Git { url: "https://github.com/Yunshiro/blood-ink.git", tag: "v0.2.0", path: "pkg/ink/ui" } }
+        Dep { name: "ink", source: .Git { url: "https://github.com/Yunshiro/blood-ink.git", tag: "v0.3.0", path: "pkg/ink" } }
+        Dep { name: "ink.markdown", source: .Git { url: "https://github.com/Yunshiro/blood-ink.git", tag: "v0.3.0", path: "pkg/ink/markdown" } }
+        Dep { name: "ink.html", source: .Git { url: "https://github.com/Yunshiro/blood-ink.git", tag: "v0.3.0", path: "pkg/ink/html" } }
+        Dep { name: "ink.ui", source: .Git { url: "https://github.com/Yunshiro/blood-ink.git", tag: "v0.3.0", path: "pkg/ink/ui" } }
     ]
     grants: [
         Grant { via: ["ink.ui", "ui"], allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
@@ -102,7 +132,7 @@ Package {
 `allow_callbacks: ["blood_ui_live_relayout_cb"]`. Because `ui`'s C code is transitive for the
 app, the CLI asks for the `Grant` above (usually it prints the exact line to paste into your
 manifest or workspace file during `blood pkg add`). Apps still build with Clang 16+ as any
-`pkg/ui` app does. The `ink` and `ink.markdown` packages alone need no grant.
+`pkg/ui` app does. The `ink`, `ink.markdown`, and `ink.html` packages alone need no grant.
 
 ### Core without a window
 
@@ -112,6 +142,7 @@ let _ = ed.move_caret(.End, false)
 let _ = ed.toggle_mark(.Bold)
 
 let md = ink.markdown.serialize(ed.doc)
+let html = ink.html.serialize(ed.doc)
 let layout = ink.layout_doc(ed.doc, 720i64 * 64i64, ink.LayoutOptions.default())
 let caret = ink.caret_box(layout, ed.doc, ed.caret)
 ```
@@ -163,9 +194,26 @@ fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
 - Put the `view` call inside `v.scroll` for long documents; the widget sizes itself to the
   cached layout height and paints into its own node.
 - `apply_editing(mut state, event)` is the clipboard-free variant, useful in headless tests.
+- For theme and font tokens, build `ink.ui.Skin.from_theme(ui.Theme.dark())`, choose
+  `ink.FontFaces`, create state with `State.new_fonted(editor, width, faces)` (or call
+  `remeasure` afterwards for host widths), and pass `Skin.with_fonts(skin, faces)` to `view`.
 
 See `pkg/ink/ui/editor_tests.blood` for a complete headless example that paints a rich
 document, drives pointer/keyboard/IME input, and checks cached layout and visual motion.
+
+## Examples
+
+Small runnable packages live in `examples/`:
+
+- `examples/core_tour`: headless editing, layout, caret geometry, Markdown and HTML output.
+- `examples/md_plain`: read Markdown on stdin and print its plain text.
+- `examples/ui_editor`: minimal `pkg/ui` window hosting the editor.
+
+```sh
+blood run core_tour.main
+blood run ui_editor.main
+blood run md_plain.main < README.md
+```
 
 ## Develop
 
@@ -182,10 +230,10 @@ blood lint pkg/ink pkg/ink/markdown pkg/ink/ui
 ## Release (Git, no registry)
 
 ```sh
-git tag -a v0.2.0 -m "blood-ink v0.2.0"
+git tag -a v0.3.0 -m "blood-ink v0.3.0"
 git push -u origin main
-git push origin v0.2.0
+git push origin v0.3.0
 ```
 
-Consumers pin `v0.2.0` (or a 40-hex commit SHA) as above. Future versions: bump the
+Consumers pin `v0.3.0` (or a 40-hex commit SHA) as above. Future versions: bump the
 `version:` field in the three `package.blood` manifests, tag, and push.

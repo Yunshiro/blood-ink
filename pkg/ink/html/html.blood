@@ -1,0 +1,560 @@
+namespace ink.html
+
+// HTML <-> `ink.Doc` adapter. Supports paragraphs, headings, blockquotes,
+// nested bullet/numbered lists, task-list checkboxes, fenced code blocks and
+// inline strong/em/u/s/code marks. Tags are matched lowercase, mirroring what
+// `serialize` emits.
+
+priv fn find_from_opt(s: str, needle: str, from: u64) -> Option<u64> {
+    try { Option.Some(s.find_from(needle, from)?) } catch { std.NotFound {} => .None }
+}
+
+priv fn escape_html(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let len = text.len()
+    while i < len {
+        let j = i + 1u64
+        while j < len && !text.is_char_boundary(j) { j += 1u64 }
+        let c = text.byte(i)
+        if c == '&' { out.push("&amp;") }
+        else if c == '<' { out.push("&lt;") }
+        else if c == '>' { out.push("&gt;") }
+        else if c == '"' { out.push("&quot;") }
+        else { out.push(text[i..j]) }
+        i = j
+    }
+    out
+}
+
+priv fn decode_entities(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let len = text.len()
+    while i < len {
+        if text.byte(i) == '&' {
+            match find_from_opt(text, ";", i + 1u64) {
+                .Some(semi) => {
+                    if semi - i <= 12u64 {
+                        let name = text[i + 1u64..semi]
+                        let rep: Option<str> = if name == "amp" { .Some("&") }
+                            else if name == "lt" { .Some("<") }
+                            else if name == "gt" { .Some(">") }
+                            else if name == "quot" { .Some("\"") }
+                            else if name == "apos" || name == "#39" { .Some("'") }
+                            else if name == "nbsp" { .Some(" ") }
+                            else { .None }
+                        match rep {
+                            .Some(r) => {
+                                out.push(r)
+                                i = semi + 1u64
+                                continue
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        let j = i + 1u64
+        while j < len && !text.is_char_boundary(j) { j += 1u64 }
+        out.push(text[i..j])
+        i = j
+    }
+    out
+}
+
+priv fn inline_html(runs: Vec<ink.Run>) -> str {
+    let out: str = ""
+    for r in runs {
+        if r.text.is_empty() { continue }
+        let body = escape_html(r.text)
+        let part: str = ""
+        if r.marks.math {
+            part.push("<span class=\"math\">")
+            part.push(body)
+            part.push("</span>")
+        } else if r.marks.code {
+            part.push("<code>")
+            part.push(body)
+            part.push("</code>")
+        } else {
+            if r.marks.bold { part.push("<strong>") }
+            if r.marks.italic { part.push("<em>") }
+            if r.marks.underline { part.push("<u>") }
+            if r.marks.strike { part.push("<s>") }
+            part.push(body)
+            if r.marks.strike { part.push("</s>") }
+            if r.marks.underline { part.push("</u>") }
+            if r.marks.italic { part.push("</em>") }
+            if r.marks.bold { part.push("</strong>") }
+        }
+        if r.link.is_empty() {
+            out.push(part)
+        } else {
+            out.push("<a href=\"")
+            out.push(escape_html(r.link))
+            out.push("\">")
+            out.push(part)
+            out.push("</a>")
+        }
+    }
+    out
+}
+
+priv fn list_open(tag_is_ol: bool) -> str {
+    if tag_is_ol { "<ol>\n" } else { "<ul>\n" }
+}
+
+priv fn list_close(tag_is_ol: bool) -> str {
+    if tag_is_ol { "</ol>\n" } else { "</ul>\n" }
+}
+
+priv fn list_html(doc: ink.Doc, start: u64, level: u8) -> (str, u64) {
+    let out: str = ""
+    let i = start
+    let is_ol = doc.blocks[i].kind is .Numbered
+    out.push(list_open(is_ol))
+    while i < doc.blocks.len() {
+        let b = doc.blocks[i]
+        if !b.kind.is_list() || b.indent != level { break }
+        if (b.kind is .Numbered) != is_ol { break }
+        out.push("<li>")
+        match b.checked {
+            .Some(done) => {
+                if done {
+                    out.push("<input type=\"checkbox\" disabled checked> ")
+                } else {
+                    out.push("<input type=\"checkbox\" disabled> ")
+                }
+            }
+            .None => {}
+        }
+        out.push(inline_html(b.runs))
+        i += 1u64
+        if i < doc.blocks.len() && doc.blocks[i].kind.is_list() && doc.blocks[i].indent > level {
+            let (child, next) = list_html(doc, i, doc.blocks[i].indent)
+            out.push(child)
+            i = next
+        }
+        out.push("</li>\n")
+    }
+    out.push(list_close(is_ol))
+    (out, i)
+}
+
+/// Serialize a document as canonical HTML.
+pub fn serialize(doc: ink.Doc) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let n = doc.blocks.len()
+    while i < n {
+        let b = doc.blocks[i]
+        if b.kind is .Code {
+            out.push("<pre><code>")
+            let first = true
+            while i < n && doc.blocks[i].kind is .Code {
+                if !first { out.push("\n") }
+                first = false
+                out.push(escape_html(doc.blocks[i].text()))
+                i += 1u64
+            }
+            out.push("</code></pre>\n")
+            continue
+        }
+        if b.kind.is_list() {
+            let (frag, next) = list_html(doc, i, b.indent)
+            out.push(frag)
+            i = next
+            continue
+        }
+        match b.kind {
+            .Heading { level } => {
+                let lv: u8 = if level < 1u8 { 1u8 } else if level > 6u8 { 6u8 } else { level }
+                let tag = "h${lv}"
+                out.push("<${tag}>")
+                out.push(inline_html(b.runs))
+                out.push("</${tag}>\n")
+            }
+            .Quote => {
+                out.push("<blockquote>")
+                out.push(inline_html(b.runs))
+                out.push("</blockquote>\n")
+            }
+            .Paragraph => {
+                out.push("<p>")
+                out.push(inline_html(b.runs))
+                out.push("</p>\n")
+            }
+            .Rule => { out.push("<hr>\n") }
+            .Image => {
+                out.push("<img src=\"")
+                out.push(escape_html(b.url))
+                out.push("\" alt=\"")
+                out.push(escape_html(b.text()))
+                out.push("\">\n")
+            }
+            .Math => {
+                out.push("<div class=\"math\">")
+                out.push(escape_html(b.text()))
+                out.push("</div>\n")
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+    let end = out.len()
+    while end > 0u64 && out.byte(end - 1u64) == '\n' { end -= 1u64 }
+    if end == out.len() { out } else { out[0..end].clone() }
+}
+
+priv fn tag_name(body: str) -> str {
+    let end: u64 = 0
+    while end < body.len() {
+        let c = body.byte(end)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { break }
+        end += 1u64
+    }
+    body[0..end].clone()
+}
+
+priv fn tag_attrs(body: str) -> str {
+    let start: u64 = 0
+    while start < body.len() {
+        let c = body.byte(start)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { break }
+        start += 1u64
+    }
+    body[start..].trim()
+}
+
+priv fn heading_tag_level(name: str) -> u8 {
+    if name.len() != 2u64 || name.byte(0) != 'h' { return 0u8 }
+    let c = name.byte(1)
+    if c >= '1' && c <= '6' { c - 48u8 } else { 0u8 }
+}
+
+priv fn attr_value(body: str, key: str) -> str {
+    let needle = "${key}=\""
+    match find_from_opt(body, needle, 0u64) {
+        .Some(i) => {
+            let start = i + needle.len()
+            match find_from_opt(body, "\"", start) {
+                .Some(end) => body[start..end].clone()
+                .None => ""
+            }
+        }
+        .None => {
+            let needle2 = "${key}='"
+            match find_from_opt(body, needle2, 0u64) {
+                .Some(i) => {
+                    let start = i + needle2.len()
+                    match find_from_opt(body, "'", start) {
+                        .Some(end) => body[start..end].clone()
+                        .None => ""
+                    }
+                }
+                .None => ""
+            }
+        }
+    }
+}
+
+priv fn attrs_have_word(attrs: str, word: str) -> bool {
+    attrs.contains(word)
+}
+
+priv struct Parser {
+    blocks: Vec<ink.Block>
+    runs: Vec<ink.Run>
+    marks: ink.Marks
+    kind: ink.BlockKind
+    indent: u8
+    checked: Option<bool>
+    open: bool
+    list_kinds: Vec<ink.BlockKind>
+    links: Vec<str>
+    in_pre: bool
+    pre_text: str
+}
+
+priv fn Parser.new() -> Parser {
+    Parser {
+        blocks: []
+        runs: []
+        marks: ink.Marks.none()
+        kind: .Paragraph
+        indent: 0u8
+        checked: .None
+        open: false
+        list_kinds: []
+        links: []
+        in_pre: false
+        pre_text: ""
+    }
+}
+
+priv fn Parser.flush(mut p: Parser) {
+    if !p.open { return }
+    let runs = p.runs.clone()
+    let kind = p.kind
+    let indent = p.indent
+    let checked = p.checked
+    p.runs = []
+    p.kind = .Paragraph
+    p.indent = 0u8
+    p.checked = .None
+    p.open = false
+    p.blocks.push(ink.Block { kind, runs, indent, checked })
+}
+
+priv fn Parser.start(mut p: Parser, kind: ink.BlockKind, indent: u8) {
+    p.flush()
+    p.open = true
+    p.kind = kind
+    p.indent = indent
+    p.checked = .None
+    p.runs = []
+}
+
+priv fn Parser.ensure(mut p: Parser) {
+    if !p.open {
+        p.open = true
+        p.kind = .Paragraph
+        p.indent = 0u8
+        p.checked = .None
+        p.runs = []
+    }
+}
+
+priv fn Parser.current_link(p: Parser) -> str {
+    if p.links.is_empty() { "" } else { p.links[p.links.len() - 1u64].clone() }
+}
+
+priv fn Parser.push_text(mut p: Parser, text: str) {
+    let t: str = if p.checked is .Some(_) && p.runs.is_empty() { text.trim() } else { text }
+    if t.is_empty() { return }
+    let marks = p.marks
+    let link = p.current_link()
+    p.runs.push(ink.Run { text: t.clone(), marks, link })
+}
+
+priv fn Parser.emit_pre(mut p: Parser) {
+    let text = p.pre_text.clone()
+    p.pre_text = ""
+    p.in_pre = false
+    if text.is_empty() { return }
+    let lines = text.split("\n")
+    let count = lines.len()
+    if count > 0u64 && lines[count - 1u64].is_empty() { count -= 1u64 }
+    for i in 0..count {
+        p.blocks.push(ink.Block.with_text(.Code, lines[i]))
+    }
+}
+
+priv fn Parser.pop_list(mut p: Parser) {
+    if p.list_kinds.is_empty() { return }
+    let n = p.list_kinds.len() - 1u64
+    p.list_kinds.truncate(n)
+}
+
+priv fn Parser.open_tag(mut p: Parser, name: str, body: str) {
+    let lvl = heading_tag_level(name)
+    if lvl > 0u8 {
+        p.start(.Heading { level: lvl }, 0u8)
+        return
+    }
+    match name {
+        "p" => p.start(.Paragraph, 0u8)
+        "blockquote" => p.start(.Quote, 0u8)
+        "ul" => {
+            p.flush()
+            p.list_kinds.push(.Bullet)
+        }
+        "ol" => {
+            p.flush()
+            p.list_kinds.push(.Numbered)
+        }
+        "li" => {
+            let depth = if p.list_kinds.is_empty() { 0u64 } else { p.list_kinds.len() - 1u64 }
+            let kind: ink.BlockKind = if p.list_kinds.is_empty() { .Bullet } else { p.list_kinds[depth] }
+            p.start(kind, (if depth > 15u64 { 15u64 } else { depth }).to_u8())
+        }
+        "pre" => {
+            p.flush()
+            p.in_pre = true
+            p.pre_text = ""
+        }
+        "strong" => { p.marks.bold = true }
+        "b" => { p.marks.bold = true }
+        "em" => { p.marks.italic = true }
+        "i" => { p.marks.italic = true }
+        "u" => { p.marks.underline = true }
+        "s" => { p.marks.strike = true }
+        "del" => { p.marks.strike = true }
+        "strike" => { p.marks.strike = true }
+        "code" => {
+            if !p.in_pre { p.marks.code = true }
+        }
+        "span" => {
+            let attrs = tag_attrs(body)
+            if attrs_have_word(attrs, "math") { p.marks.math = true }
+        }
+        "math" => { p.marks.math = true }
+        "a" => {
+            let href = attr_value(body, "href")
+            p.links.push(href)
+        }
+        "hr" => {
+            p.flush()
+            p.blocks.push(ink.Block.new(.Rule))
+        }
+        "img" => {
+            p.flush()
+            let src = attr_value(body, "src")
+            let alt = attr_value(body, "alt")
+            let runs: Vec<ink.Run> = []
+            if !alt.is_empty() {
+                runs.push(ink.Run { text: alt, marks: ink.Marks.none(), link: "" })
+            }
+            p.blocks.push(ink.Block { kind: .Image, runs, url: src })
+        }
+        "div" => {
+            let attrs = tag_attrs(body)
+            if attrs_have_word(attrs, "math") {
+                p.start(.Math, 0u8)
+            }
+        }
+        "br" => {
+            if p.in_pre { p.pre_text.push("\n") }
+            else if p.open { p.runs.push(ink.Run { text: " ", marks: p.marks }) }
+        }
+        "input" => {
+            if !p.in_pre && p.open && p.kind.is_list() {
+                let attrs = tag_attrs(body)
+                if attrs.contains("checkbox") {
+                    if attrs.contains("checked") {
+                        p.checked = .Some(true)
+                    } else {
+                        p.checked = .Some(false)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Parser.close_tag(mut p: Parser, name: str) {
+    let lvl = heading_tag_level(name)
+    if lvl > 0u8 {
+        p.flush()
+        return
+    }
+    match name {
+        "p" => p.flush()
+        "blockquote" => p.flush()
+        "li" => p.flush()
+        "ul" => {
+            p.flush()
+            p.pop_list()
+        }
+        "ol" => {
+            p.flush()
+            p.pop_list()
+        }
+        "pre" => {
+            if p.in_pre { p.emit_pre() }
+        }
+        "strong" => { p.marks.bold = false }
+        "b" => { p.marks.bold = false }
+        "em" => { p.marks.italic = false }
+        "i" => { p.marks.italic = false }
+        "u" => { p.marks.underline = false }
+        "s" => { p.marks.strike = false }
+        "del" => { p.marks.strike = false }
+        "strike" => { p.marks.strike = false }
+        "code" => {
+            if !p.in_pre { p.marks.code = false }
+        }
+        "span" => { p.marks.math = false }
+        "math" => { p.marks.math = false }
+        "a" => {
+            if !p.links.is_empty() {
+                let n = p.links.len() - 1u64
+                p.links.truncate(n)
+            }
+        }
+        "div" => { if p.kind is .Math { p.flush() } }
+        _ => {}
+    }
+}
+
+/// Parse a lowercase HTML fragment into a structured document.
+pub fn parse(html: str) -> ink.Doc {
+    let p = Parser.new()
+    let i: u64 = 0
+    while i < html.len() {
+        let c = html.byte(i)
+        if c == '<' {
+            let rest = html[i..]
+            if rest.starts_with("<!--") {
+                match find_from_opt(html, "-->", i + 4u64) {
+                    .Some(end) => { i = end + 3u64 }
+                    .None => { i = html.len() }
+                }
+                continue
+            }
+            match find_from_opt(html, ">", i + 1u64) {
+                .Some(gt) => {
+                    let raw = html[i + 1u64..gt].trim()
+                    if raw.starts_with("/") {
+                        let body = raw[1u64..].trim()
+                        p.close_tag(tag_name(body))
+                    } else {
+                        let body = if raw.ends_with("/") {
+                            raw[0..raw.len() - 1u64].trim()
+                        } else {
+                            raw
+                        }
+                        let name = tag_name(body)
+                        p.open_tag(name, body)
+                    }
+                    i = gt + 1u64
+                }
+                .None => {
+                    if !p.in_pre {
+                        p.ensure()
+                        p.push_text(decode_entities(html[i..]))
+                    }
+                    break
+                }
+            }
+        } else {
+            let end = match find_from_opt(html, "<", i) {
+                .Some(lt) => lt
+                .None => html.len()
+            }
+            let raw = html[i..end]
+            if p.in_pre {
+                p.pre_text.push(decode_entities(raw))
+            } else {
+                let text = decode_entities(raw)
+                if p.open {
+                    p.push_text(text)
+                } else if !text.trim().is_empty() {
+                    p.ensure()
+                    p.push_text(text.trim())
+                }
+            }
+            i = end
+        }
+    }
+    if p.in_pre { p.emit_pre() }
+    p.flush()
+    if p.blocks.is_empty() {
+        p.blocks.push(ink.Block.new(.Paragraph))
+    }
+    ink.Doc { blocks: p.blocks }
+}

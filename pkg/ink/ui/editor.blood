@@ -3,7 +3,7 @@ namespace ink.ui
 // Rich-text editor widget for `pkg/ui`. The app owns a `State`, draws with `view`,
 // and feeds input messages back through `apply` from its update function.
 
-/// Colors used while painting the editor.
+/// Colors and font face slots used while painting the editor.
 @derive(Copy)
 pub struct Skin {
     pub bg: ui.Color
@@ -14,6 +14,7 @@ pub struct Skin {
     pub selection: ui.Color
     pub caret: ui.Color
     pub quote_bar: ui.Color
+    pub faces: ink.FontFaces
 }
 
 pub fn Skin.dark() -> Skin {
@@ -26,6 +27,7 @@ pub fn Skin.dark() -> Skin {
         selection: ui.Color.srgb(106u8, 169u8, 255u8, 0.30)
         caret: ui.Color.srgb(230u8, 232u8, 236u8, 1.0)
         quote_bar: ui.Color.srgb(74u8, 84u8, 102u8, 1.0)
+        faces: ink.FontFaces.default()
     }
 }
 
@@ -39,7 +41,29 @@ pub fn Skin.light() -> Skin {
         selection: ui.Color.srgb(37u8, 99u8, 235u8, 0.18)
         caret: ui.Color.srgb(23u8, 24u8, 27u8, 1.0)
         quote_bar: ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+        faces: ink.FontFaces.default()
     }
+}
+
+/// Build an editor skin from a host `ui.Theme` palette, so apps can follow the
+/// same color tokens as the rest of their window.
+pub fn Skin.from_theme(t: ui.Theme) -> Skin {
+    Skin {
+        bg: t.bg
+        text: t.text
+        muted: t.muted
+        accent: t.accent
+        code_bg: t.surface
+        selection: ui.Color.over_srgb(t.bg, t.accent, 0.25)
+        caret: t.text
+        quote_bar: t.border
+        faces: ink.FontFaces.default()
+    }
+}
+
+/// Copy of `s` painting and measuring with custom font face slots.
+pub fn Skin.with_fonts(s: Skin, faces: ink.FontFaces) -> Skin {
+    Skin { faces, ..s }
 }
 
 /// Widget state owned by the host application. Holds the editor, the cached layout
@@ -47,19 +71,33 @@ pub fn Skin.light() -> Skin {
 pub struct State {
     pub editor: ink.Editor
     pub dragging: bool
+    pub read_only: bool
+    pub placeholder: str
     width: i64
     table: ink.MeasureTable
     cache: ink.LayoutCache
+    clip_html: str
+    clip_plain: str
 }
 
 /// Build a state at `width_raw` (`Pt64` units) using fallback scalar metrics.
 pub fn State.new(move editor: ink.Editor, width_raw: i64) -> State {
+    State.new_fonted(move editor, width_raw, ink.FontFaces.default())
+}
+
+/// Build a state measuring with custom face slots; pass the same faces to
+/// `Skin.with_fonts` so painting and layout agree.
+pub fn State.new_fonted(move editor: ink.Editor, width_raw: i64, faces: ink.FontFaces) -> State {
     let st = State {
         editor
         dragging: false
+        read_only: false
+        placeholder: ""
         width: width_raw
-        table: ink.MeasureTable.new()
+        table: ink.MeasureTable.with_faces(faces)
         cache: ink.LayoutCache.new()
+        clip_html: ""
+        clip_plain: ""
     }
     st.relayout()
     st
@@ -97,6 +135,53 @@ pub fn State.caret_box(st: State) -> ink.CaretBox {
     ink.caret_box_with(st.cache.layout, st.editor.doc, st.editor.caret, st.table)
 }
 
+/// HTML serialization of the current selection (for rich clipboard hosts).
+pub fn State.selection_html(st: State) -> str {
+    ink.html.serialize(st.editor.selected_doc())
+}
+
+/// Insert an HTML fragment at the caret (replacing any selection), as one undo step.
+pub fn State.paste_html(mut st: State, html: str) -> bool {
+    if st.read_only { return false }
+    let before = st.editor.rev
+    let changed = st.editor.insert_doc(ink.html.parse(html))
+    if st.editor.rev != before { st.relayout() }
+    changed
+}
+
+/// Latest document revision; compare with an earlier value to detect changes.
+pub fn State.revision(st: State) -> u64 {
+    st.editor.rev
+}
+
+/// Plain text of the document for accessibility consumers.
+pub fn State.accessibility_text(st: State) -> str {
+    st.editor.plain_text()
+}
+
+/// Scroll top (raw `Pt64`) that keeps the caret inside `viewport_h_raw` when starting
+/// from `scroll_top_raw`; use it to drive the host's scroll view.
+pub fn State.scroll_caret_into_view(st: State, viewport_h_raw: i64, scroll_top_raw: i64) -> i64 {
+    let cb = st.caret_box()
+    let vh: i64 = if viewport_h_raw < 1i64 { 1i64 } else { viewport_h_raw }
+    let max_top: i64 = if st.cache.layout.height > vh { st.cache.layout.height - vh } else { 0i64 }
+    let top = scroll_top_raw
+    if cb.y < top {
+        top = cb.y
+    } else if cb.y + cb.h > top + vh {
+        top = cb.y + cb.h - vh
+    }
+    if top < 0i64 { top = 0i64 }
+    if top > max_top { top = max_top }
+    top
+}
+
+/// Link target at a point in editor-local points, or "" when none.
+pub fn State.link_at(st: State, x: f32, y: f32) -> str {
+    let p = ink.hit_test_with(st.cache.layout, st.editor.doc, to_raw(x), to_raw(y), st.table)
+    st.editor.doc.link_at(p)
+}
+
 /// Measure every scalar and style metric in `doc` that the table does not know yet
 /// through `ui.WindowHost`, then invalidate and rebuild the layout when anything was added.
 pub fn State.remeasure(mut st: State, host: u64) -> bool needs { ui.WindowHost } {
@@ -116,7 +201,7 @@ priv fn measure_doc(mut t: ink.MeasureTable, doc: ink.Doc, options: ink.LayoutOp
             if r.text.is_empty() { continue }
             let style = ink.style_for(options, b.kind, r.marks)
             let size_raw = style.size.raw
-            let face = ink.measure_face(style)
+            let face = t.face_for(style)
             let size_pt = size_raw.to_f32() / 64.0
             if !t.has_metrics(size_raw, face) {
                 let slots: [f32; 4] = [0.0; 4]
@@ -143,11 +228,26 @@ priv fn measure_doc(mut t: ink.MeasureTable, doc: ink.Doc, options: ink.LayoutOp
             let text = r.text
             let len = text.len()
             let i: u64 = 0
+            let joined = false
             while i < len {
                 let d = std.text.decode_char_bounded(text, i, len)
                 let n = d.len
                 if n == 0u64 { break }
                 let cp = d.c
+                if cp == 0x200Du32 {
+                    joined = true
+                    i += n
+                    continue
+                }
+                if joined {
+                    joined = false
+                    i += n
+                    continue
+                }
+                if ink.is_zero_width_scalar(cp) {
+                    i += n
+                    continue
+                }
                 if !t.has_width(size_raw, face, cp) {
                     let sub: view str = text[i..i + n]
                     let bytes = std.bytes.of_str(sub)
@@ -167,7 +267,7 @@ priv fn measure_doc(mut t: ink.MeasureTable, doc: ink.Doc, options: ink.LayoutOp
 
 /// Semantic input messages emitted by `view` and consumed by `apply`.
 pub enum Event {
-    Down { x: f32, y: f32, shift: bool }
+    Down { x: f32, y: f32, shift: bool, clicks: u32 }
     Move { x: f32, y: f32 }
     Up
     Cancel
@@ -195,7 +295,7 @@ pub fn input_event<Msg>(move e: ui.InputEvent, dragging: bool, to_msg: fn(Event)
     match e.kind {
         .Down { button, clicks } => {
             if button is ui.Button.Left && clicks >= 1u32 {
-                .Send(to_msg(.Down { x, y, shift: mods.shift }))
+                .Send(to_msg(.Down { x, y, shift: mods.shift, clicks }))
             } else {
                 .Pass
             }
@@ -248,53 +348,80 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
     let meas = st.table
     let options = lay.options
     // Block backgrounds, quote bars and list markers.
-    let num: u64 = 0
+    let nums: Vec<u64> = Vec.filled(16u64, 0u64)
     for bi in 0..doc.blocks.len() {
         let b = doc.blocks[bi]
         let bb = lay.blocks[bi]
-        if b.kind is .Code {
+        let b_lvl: i64 = if b.indent > 15u8 { 15i64 } else { b.indent.to_i64() }
+        if b.kind is .Code || b.kind is .Math || b.kind is .Image {
             let _ = v.paint_rect(ui.PaintRect {
                 at: ui.Rect.new(0.0, to_pt(bb.top), to_pt(st.width), to_pt(bb.height))
                 fill: skin.code_bg
                 radius: 6.0
             })
         }
-        if b.kind is .Quote {
+        if b.kind is .Rule {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(0.0, to_pt(bb.top), 3.0, to_pt(bb.height))
+                at: ui.Rect.new(0.0, to_pt(bb.top) + to_pt(bb.height) * 0.5, to_pt(st.width), 1.0)
+                fill: skin.quote_bar
+            })
+        }
+        if b.kind is .Quote {
+            let x = to_pt(options.quote_indent * b_lvl)
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(x, to_pt(bb.top), 3.0, to_pt(bb.height))
                 fill: skin.quote_bar
                 radius: 1.5
             })
         }
         let first_li = bb.line_start.to_u64()
-        let marker_font = ui.Font.sized(to_pt(options.body), ui.FACE_REGULAR)
+        let marker_font = ui.Font.sized(to_pt(options.body), skin.faces.regular)
+        let marker_x = to_pt(options.list_indent * b_lvl)
+        let marker_w = to_pt(options.list_indent) - 6.0
         match b.kind {
             .Bullet => {
-                num = 0
+                for k in 0..16u64 { nums[k] = 0u64 }
                 if first_li < lay.lines.len() {
                     let ln = lay.lines[first_li]
-                    let _ = v.paint_text("•", ui.PaintText {
-                        at: ui.Rect.new(0.0, to_pt(ln.y), to_pt(options.list_indent) - 6.0, to_pt(ln.h))
-                        color: skin.muted
+                    let label: str = match b.checked {
+                        .Some(done) => if done { "[x]" } else { "[ ]" }
+                        .None => "•"
+                    }
+                    let color: ui.Color = match b.checked {
+                        .Some(done) => if done { skin.accent } else { skin.muted }
+                        .None => skin.muted
+                    }
+                    let _ = v.paint_text(label, ui.PaintText {
+                        at: ui.Rect.new(marker_x, to_pt(ln.y), marker_w, to_pt(ln.h))
+                        color
                         font: marker_font
                     })
                 }
             }
             .Numbered => {
-                num += 1
+                let lvl_ix = if b.indent > 15u8 { 15u64 } else { b.indent.to_u64() }
+                for k in (lvl_ix + 1u64)..16u64 { nums[k] = 0u64 }
+                nums[lvl_ix] += 1u64
                 if first_li < lay.lines.len() {
                     let ln = lay.lines[first_li]
-                    let label = std.text.show(num)
+                    let label = std.text.show(nums[lvl_ix])
                     label.push(".")
                     let _ = v.paint_text(label, ui.PaintText {
-                        at: ui.Rect.new(0.0, to_pt(ln.y), to_pt(options.list_indent) - 6.0, to_pt(ln.h))
+                        at: ui.Rect.new(marker_x, to_pt(ln.y), marker_w, to_pt(ln.h))
                         color: skin.muted
                         font: marker_font
                     })
                 }
             }
-            _ => { num = 0 }
+            _ => { for k in 0..16u64 { nums[k] = 0u64 } }
         }
+    }
+    if !st.placeholder.is_empty() && doc.to_text().is_empty() {
+        let _ = v.paint_text(st.placeholder, ui.PaintText {
+            at: ui.Rect.new(0.0, 0.0, to_pt(st.width), to_pt(options.body * 2i64))
+            color: skin.muted
+            font: ui.Font.sized(to_pt(options.body), skin.faces.regular)
+        })
     }
     // Selection highlights.
     let sel = ed.selection()
@@ -361,21 +488,27 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
         let b_end = a + rb.byte_len.to_u64()
         if b_end > text.len() { continue }
         let style = ink.style_for(options, b.kind, rb.marks)
-        let face: u8 = if b.kind is .Code || rb.marks.code {
-            ui.FACE_MONO
+        let link = b.link_covering(a)
+        let mono = b.kind is .Code || b.kind is .Math || rb.marks.code || rb.marks.math
+        let face: u8 = if mono {
+            skin.faces.mono
         } else if rb.marks.bold {
-            ui.FACE_BOLD
+            skin.faces.bold
         } else {
-            ui.FACE_REGULAR
+            skin.faces.regular
         }
-        let color: ui.Color = if rb.marks.code || b.kind is .Code { skin.accent } else { skin.text }
+        let color: ui.Color = if mono || !link.is_empty() {
+            skin.accent
+        } else {
+            skin.text
+        }
         let part: view str = text[a..b_end]
         let _ = v.paint_text(part, ui.PaintText {
             at: ui.Rect.new(to_pt(rb.x), to_pt(rb.y), to_pt(rb.w), to_pt(rb.h))
             color
             font: ui.Font.sized(to_pt(style.size.raw), face)
         })
-        if rb.marks.underline {
+        if rb.marks.underline || !link.is_empty() {
             let _ = v.paint_rect(ui.PaintRect {
                 at: ui.Rect.new(to_pt(rb.x), to_pt(rb.y + rb.h) - 1.0, to_pt(rb.w), 1.0)
                 fill: color
@@ -390,11 +523,13 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
     }
     // Caret.
     let cb = ink.caret_box_with(lay, doc, ed.caret, meas)
-    let _ = v.paint_rect(ui.PaintRect {
-        at: ui.Rect.new(to_pt(cb.x), to_pt(cb.y), 1.5, to_pt(cb.h))
-        fill: skin.caret
-        radius: 0.75
-    })
+    if !st.read_only {
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(to_pt(cb.x), to_pt(cb.y), 1.5, to_pt(cb.h))
+            fill: skin.caret
+            radius: 0.75
+        })
+    }
     // IME preedit, drawn at the caret in the accent color with an underline.
     if !ed.preedit.is_empty() {
         let style = ink.style_for(options, .Paragraph, ink.Marks.none())
@@ -402,7 +537,7 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
         let _ = v.paint_text(ed.preedit, ui.PaintText {
             at: ui.Rect.new(to_pt(cb.x), to_pt(cb.y), to_pt(w), to_pt(cb.h))
             color: skin.accent
-            font: ui.Font.sized(to_pt(options.body), ui.FACE_REGULAR)
+            font: ui.Font.sized(to_pt(options.body), skin.faces.regular)
         })
         let _ = v.paint_rect(ui.PaintRect {
             at: ui.Rect.new(to_pt(cb.x), to_pt(cb.y) + to_pt(cb.h) - 2.0, to_pt(w), 1.0)
@@ -449,6 +584,7 @@ pub fn clear_ime_cursor(host: u64) needs { ui.WindowHost } {
 /// Apply one semantic event without clipboard access. Returns true when the document
 /// or selection changed. Clipboard shortcuts are handled by `apply`.
 pub fn apply_editing(mut st: State, event: Event) -> bool {
+    if st.read_only { return false }
     let before = st.editor.rev
     let changed = apply_event(mut st, event)
     if st.editor.rev != before {
@@ -459,9 +595,15 @@ pub fn apply_editing(mut st: State, event: Event) -> bool {
 
 priv fn apply_event(mut st: State, event: Event) -> bool {
     match event {
-        .Down { x, y, shift } => {
+        .Down { x, y, shift, clicks } => {
             let p = ink.hit_test_with(st.cache.layout, st.editor.doc, to_raw(x), to_raw(y), st.table)
-            st.editor.set_caret(p, shift)
+            if clicks >= 3u32 {
+                let _ = st.editor.select_block_at(p)
+            } else if clicks == 2u32 {
+                let _ = st.editor.select_word_at(p)
+            } else {
+                st.editor.set_caret(p, shift)
+            }
             st.dragging = true
             true
         }
@@ -498,16 +640,19 @@ priv fn apply_event(mut st: State, event: Event) -> bool {
     }
 }
 
-priv fn copy_selection(st: State, host: u64) needs { ui.WindowHost } {
+priv fn copy_selection(mut st: State, host: u64) needs { ui.WindowHost } {
     let text = st.editor.selected_text()
-    if text.is_empty() || host == 0u64 { return }
+    if text.is_empty() { return }
+    st.clip_plain = text.clone()
+    st.clip_html = ink.html.serialize(st.editor.selected_doc())
+    if host == 0u64 { return }
     let bytes = std.bytes.of_str(text)
     let _ = ui.WindowHost.clipboard_write(host, bytes.view_of())
 }
 
 priv fn cut_selection(mut st: State, host: u64) -> bool needs { ui.WindowHost } {
     if !st.editor.has_selection() { return false }
-    copy_selection(st, host)
+    copy_selection(mut st, host)
     st.editor.delete_selection()
 }
 
@@ -520,6 +665,13 @@ priv fn read_clipboard(host: u64) -> str needs { ui.WindowHost } {
     std.text.from_utf8_slice(dst[0u64..n]) ?? ""
 }
 
+priv fn is_list_kind(kind: ink.BlockKind) -> bool {
+    match kind {
+        .Bullet | .Numbered => true
+        _ => false
+    }
+}
+
 priv fn letter_lower(key: ui.KeyIn) -> u32 {
     match key {
         .Char { ch } => if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
@@ -530,18 +682,29 @@ priv fn letter_lower(key: ui.KeyIn) -> u32 {
 /// Apply one semantic event including clipboard shortcuts. Needs a live host handle;
 /// pass `0` in headless contexts (clipboard reads and writes are then skipped).
 pub fn apply(mut st: State, event: Event, host: u64) -> bool needs { ui.WindowHost } {
+    if st.read_only {
+        st.dragging = false
+        return false
+    }
     let before = st.editor.rev
     let changed = match event {
         .Key { key, mods, repeat } => {
             let lower = letter_lower(key)
             if mods.cmd && lower == 99u32 {
-                copy_selection(st, host)
+                copy_selection(mut st, host)
                 false
             } else if mods.cmd && lower == 120u32 {
                 cut_selection(mut st, host)
             } else if mods.cmd && lower == 118u32 {
                 let clip = read_clipboard(host)
-                if clip.is_empty() { false } else { st.editor.insert_text(clip) }
+                let rich = !st.clip_html.is_empty() && (clip.is_empty() || clip == st.clip_plain)
+                if rich {
+                    st.editor.insert_doc(ink.html.parse(st.clip_html))
+                } else if clip.is_empty() {
+                    false
+                } else {
+                    st.editor.insert_text(clip)
+                }
             } else {
                 apply_event(mut st, .Key { key, mods, repeat })
             }
@@ -575,10 +738,50 @@ priv fn apply_key_editing(mut st: State, key: ui.KeyIn, mods: ui.Mods) -> bool {
         return false
     }
     match key {
-        .Backspace => st.editor.backspace()
-        .Delete => st.editor.delete_forward()
-        .Enter => st.editor.insert_text("\n"),
-        .Tab => st.editor.insert_text("  "),
+        .Backspace => {
+            if mods.opt || mods.ctrl || mods.cmd {
+                st.editor.backspace_word()
+            } else {
+                st.editor.backspace()
+            }
+        }
+        .Delete => {
+            if mods.opt || mods.ctrl || mods.cmd {
+                st.editor.delete_word_forward()
+            } else {
+                st.editor.delete_forward()
+            }
+        }
+        .Enter => {
+            if mods.cmd {
+                st.editor.toggle_task()
+            } else {
+                let c = st.editor.caret
+                let empty_list_item = st.editor.anchor == c && c.block < st.editor.doc.blocks.len()
+                    && is_list_kind(st.editor.doc.blocks[c.block].kind)
+                    && st.editor.doc.block_len(c.block) == 0u64
+                if empty_list_item {
+                    if st.editor.doc.blocks[c.block].indent > 0u8 {
+                        st.editor.outdent_block()
+                    } else {
+                        st.editor.set_block_kind(.Paragraph)
+                    }
+                } else {
+                    st.editor.insert_text("\n")
+                }
+            }
+        }
+        .Tab => {
+            let b = st.editor.caret.block
+            let on_list = b < st.editor.doc.blocks.len() && is_list_kind(st.editor.doc.blocks[b].kind)
+            if on_list {
+                if mods.shift { st.editor.outdent_block() } else { st.editor.indent_block() }
+            } else if !mods.shift {
+                st.editor.insert_text("  ")
+            } else {
+                false
+            }
+        }
         .Escape => {
             if st.editor.has_selection() {
                 let c = st.editor.caret

@@ -175,6 +175,24 @@ test "select all spans the whole document" {
     assert e.caret == ink.Pos { block: 1, byte: 2 }
 }
 
+test "split block preserves list indentation and resets task state" {
+    let blocks: Vec<ink.Block> = []
+    blocks.push(ink.Block {
+        kind: .Bullet
+        runs: [ink.Run { text: "ab", marks: ink.Marks.none() }]
+        indent: 2u8
+        checked: .Some(true)
+    })
+    let d = ink.Doc { blocks }
+    let p = d.split_block(ink.Pos { block: 0, byte: 1 })
+    assert p == ink.Pos { block: 1, byte: 0 }
+    assert d.blocks[0u64].indent == 2u8 && d.blocks[0u64].checked == .Some(true) && d.blocks[0u64].text() == "a"
+    assert d.blocks[1u64].kind == .Bullet && d.blocks[1u64].indent == 2u8
+    assert d.blocks[1u64].checked == .Some(false) && d.blocks[1u64].text() == "b"
+    d.set_block_kind(ink.Selection { anchor: ink.Pos { block: 1, byte: 0 }, caret: ink.Pos { block: 1, byte: 1 } }, .Paragraph)
+    assert d.blocks[1u64].indent == 0u8 && d.blocks[1u64].checked == .None
+}
+
 test "block kinds toggle to paragraph" {
     let e = ink.Editor.new("title")
     assert e.toggle_block_kind(.Heading { level: 1 })
@@ -198,6 +216,120 @@ test "preedit is stored and cleared by editing" {
     e.insert_text("你")
     assert e.preedit == ""
     assert e.plain_text() == "你"
+}
+
+test "indent outdent and toggle task" {
+    let blocks: Vec<ink.Block> = []
+    blocks.push(ink.Block {
+        kind: .Bullet
+        runs: [ink.Run { text: "todo", marks: ink.Marks.none() }]
+        checked: .Some(false)
+    })
+    let e = ink.Editor.new_doc(ink.Doc { blocks })
+    assert e.indent_block()
+    assert e.doc.blocks[0u64].indent == 1u8
+    assert e.indent_block()
+    assert e.doc.blocks[0u64].indent == 2u8
+    assert e.outdent_block()
+    assert e.doc.blocks[0u64].indent == 1u8
+    assert e.toggle_task()
+    assert e.doc.blocks[0u64].checked == .Some(true)
+    assert e.toggle_task()
+    assert e.doc.blocks[0u64].checked == .Some(false)
+    assert e.undo() && e.doc.blocks[0u64].checked == .Some(true)
+    let plain = ink.Editor.new("x")
+    assert !plain.indent_block() && !plain.toggle_task()
+}
+
+test "begin edit groups undo snapshot" {
+    let e = ink.Editor.new("a")
+    e.set_caret(ink.Pos { block: 0, byte: 1 }, false)
+    e.begin_edit()
+    e.insert_text("b")
+    e.insert_text("c")
+    e.end_edit()
+    assert e.plain_text() == "abc"
+    assert e.undo_stack.len() == 1
+    assert e.undo() && e.plain_text() == "a"
+    assert e.redo() && e.plain_text() == "abc"
+}
+
+test "links survive edits and can be set or cleared" {
+    let e = ink.Editor.new("click here")
+    e.set_selection(ink.Pos { block: 0, byte: 0 }, ink.Pos { block: 0, byte: 5 })
+    assert e.set_link("https://example.test")
+    e.toggle_mark(.Bold)
+    assert e.doc.blocks[0u64].runs[0u64].link == "https://example.test"
+    assert e.doc.blocks[0u64].runs[0u64].marks.bold
+    e.set_caret(ink.Pos { block: 0, byte: 5 }, false)
+    assert e.insert_text("!")
+    assert e.doc.blocks[0u64].runs[0u64].link == "https://example.test"
+    assert e.doc.blocks[0u64].runs[0u64].text == "click!"
+    assert e.doc.link_at(ink.Pos { block: 0, byte: 3 }) == "https://example.test"
+    assert e.doc.link_at(ink.Pos { block: 0, byte: 8 }) == ""
+    e.set_selection(ink.Pos { block: 0, byte: 0 }, ink.Pos { block: 0, byte: 6 })
+    assert e.clear_link()
+    assert e.doc.link_at(ink.Pos { block: 0, byte: 2 }) == ""
+}
+
+test "insert doc preserves marks links and block kinds" {
+    let src_blocks: Vec<ink.Block> = []
+    let r0: Vec<ink.Run> = []
+    r0.push(ink.Run { text: "X", marks: ink.Marks { bold: true }, link: "u" })
+    src_blocks.push(ink.Block { kind: .Paragraph, runs: r0 })
+    let r1: Vec<ink.Run> = []
+    r1.push(ink.Run { text: "Y", marks: ink.Marks.none(), link: "" })
+    src_blocks.push(ink.Block { kind: .Bullet, runs: r1, indent: 1u8, checked: .Some(false) })
+    let src = ink.Doc { blocks: src_blocks }
+    let e = ink.Editor.new("ab")
+    e.set_caret(ink.Pos { block: 0, byte: 1 }, false)
+    assert e.insert_doc(src)
+    assert e.plain_text() == "aX\nYb"
+    assert e.doc.blocks.len() == 2
+    assert e.doc.blocks[0u64].runs[1u64].text == "X"
+    assert e.doc.blocks[0u64].runs[1u64].marks.bold && e.doc.blocks[0u64].runs[1u64].link == "u"
+    assert e.doc.blocks[1u64].kind == .Bullet && e.doc.blocks[1u64].indent == 1u8
+    assert e.doc.blocks[1u64].checked == .Some(false)
+    assert e.doc.blocks[1u64].text() == "Yb"
+}
+
+test "find and replace work next and all" {
+    let e = ink.Editor.new("foo bar foo baz foo")
+    assert e.find_next("foo")
+    assert e.selected_text() == "foo"
+    assert e.replace_next("foo", "x")
+    assert e.plain_text() == "x bar foo baz foo"
+    assert e.replace_next("foo", "x")
+    assert e.plain_text() == "x bar x baz foo"
+    assert e.replace_all("foo", "y") == 1u64
+    assert e.plain_text() == "x bar x baz y"
+    assert e.undo() && e.plain_text() == "x bar x baz foo"
+    assert !e.find_next("missing")
+    assert e.replace_all("", "z") == 0u64
+}
+
+test "spellcheck reports unknown words" {
+    let d = ink.Doc.from_text("hello wrld hello")
+    let found = d.misspelled_words("hello world")
+    assert found.len() == 1
+    assert found[0u64].anchor == ink.Pos { block: 0, byte: 6 }
+    assert found[0u64].caret == ink.Pos { block: 0, byte: 10 }
+    assert d.misspelled_words("hello wrld").len() == 0
+}
+
+test "word deletion removes whole words" {
+    let e = ink.Editor.new("one two three")
+    e.set_caret(ink.Pos { block: 0, byte: 13 }, false)
+    assert e.backspace_word()
+    assert e.plain_text() == "one two "
+    assert e.caret == ink.Pos { block: 0, byte: 8 }
+    assert e.undo() && e.plain_text() == "one two three"
+
+    let f = ink.Editor.new("one two three")
+    assert f.delete_word_forward()
+    assert f.plain_text() == " two three"
+    assert f.caret == ink.Pos { block: 0, byte: 0 }
+    assert f.undo() && f.plain_text() == "one two three"
 }
 
 test "utf8 insert keeps caret on boundary" {

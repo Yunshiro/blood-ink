@@ -1,0 +1,12 @@
+Package {
+    name: "ui_editor"
+    version: "0.2.0"
+    entry: "ui_editor.main"
+    deps: [
+        Dep { name: "ink", source: .Path { path: "../../pkg/ink" } }
+        Dep { name: "ink.markdown", source: .Path { path: "../../pkg/ink/markdown" } }
+        Dep { name: "ink.ui", source: .Path { path: "../../pkg/ink/ui" } }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

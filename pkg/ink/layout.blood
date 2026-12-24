@@ -84,7 +84,17 @@ impl ui.tokens.RichMeasurer for ScalarMeasurer {
     fn measure_text(_m: ScalarMeasurer, text: view str, style: ui.tokens.TextStyle) -> i64 {
         let sz: i64 = style.size.raw
         let acc: i64 = 0
+        let joined = false
         for c in text.chars() {
+            if c == 0x200Du32 {
+                joined = true
+                continue
+            }
+            if joined {
+                joined = false
+                continue
+            }
+            if is_zero_width_scalar(c) { continue }
             acc = std.i64.saturating_add(acc, scalar_advance(sz, c))
         }
         acc
@@ -104,7 +114,7 @@ pub fn style_for(options: LayoutOptions, kind: BlockKind, marks: Marks) -> ui.to
             else if level == 3u8 { options.h3 }
             else { options.h4 }
         }
-        .Code => options.code
+        .Code | .Math => options.code
         _ => options.body
     }
     let flags: u8 = 0u8
@@ -112,7 +122,7 @@ pub fn style_for(options: LayoutOptions, kind: BlockKind, marks: Marks) -> ui.to
     if marks.underline { flags |= ui.tokens.TEXT_FLAG_UNDERLINE }
     if marks.strike { flags |= ui.tokens.TEXT_FLAG_STRIKETHROUGH }
     let weight: u16 = if marks.bold { 700u16 } else { 400u16 }
-    let font: ui.tokens.FontSlot = if kind is .Code || marks.code { .Mono } else { .Ui }
+    let font: ui.tokens.FontSlot = if kind is .Code || kind is .Math || marks.code || marks.math { .Mono } else { .Ui }
     ui.tokens.TextStyle {
         size: ui.tokens.Pt64 { raw: size_raw }
         weight
@@ -166,7 +176,7 @@ priv fn hash_mix(h: u64, v: u64) -> u64 {
 }
 
 @overflow(wrap)
-priv fn block_hash(kind: BlockKind, runs: Vec<Run>) -> u64 {
+priv fn block_hash(kind: BlockKind, indent: u8, checked: Option<bool>, runs: Vec<Run>) -> u64 {
     let h: u64 = 14695981039346656037u64
     let tag: u64 = match kind {
         .Paragraph => 1u64
@@ -175,14 +185,25 @@ priv fn block_hash(kind: BlockKind, runs: Vec<Run>) -> u64 {
         .Bullet => 4u64
         .Numbered => 5u64
         .Code => 6u64
+        .Rule => 7u64
+        .Image => 8u64
+        .Math => 9u64
     }
     h = hash_mix(h, tag)
+    h = hash_mix(h, indent.to_u64())
+    let task: u64 = match checked {
+        .None => 0u64
+        .Some(false) => 1u64
+        .Some(true) => 2u64
+    }
+    h = hash_mix(h, task)
     for r in runs {
         let mb: u64 = (if r.marks.bold { 1u64 } else { 0u64 })
             | (if r.marks.italic { 2u64 } else { 0u64 })
             | (if r.marks.underline { 4u64 } else { 0u64 })
             | (if r.marks.strike { 8u64 } else { 0u64 })
             | (if r.marks.code { 16u64 } else { 0u64 })
+            | (if r.marks.math { 32u64 } else { 0u64 })
         h = hash_mix(h, mb)
         for i in 0..r.text.len() {
             h = hash_mix(h, r.text.byte(i).to_u64())
@@ -191,10 +212,26 @@ priv fn block_hash(kind: BlockKind, runs: Vec<Run>) -> u64 {
     h
 }
 
-priv fn indent_for(kind: BlockKind, options: LayoutOptions) -> i64 {
+/// Marks of the run that covers `byte` (start-inclusive, end-exclusive).
+/// Unlike `marks_at`, a byte at a run boundary belongs to the run starting there.
+priv fn marks_covering(b: Block, byte: u64) -> Marks {
+    let off: u64 = 0
+    for r in b.runs {
+        let rlen = r.text.len()
+        if rlen == 0 { continue }
+        if byte >= off && byte < off + rlen {
+            return r.marks
+        }
+        off += rlen
+    }
+    b.marks_at(byte)
+}
+
+priv fn indent_for(kind: BlockKind, level: u8, options: LayoutOptions) -> i64 {
+    let mult: i64 = if level > 15u8 { 16i64 } else { level.to_i64() + 1i64 }
     match kind {
-        .Quote => options.quote_indent
-        .Bullet | .Numbered => options.list_indent
+        .Quote => options.quote_indent * mult
+        .Bullet | .Numbered => options.list_indent * mult
         _ => 0i64
     }
 }
@@ -205,8 +242,8 @@ priv fn layout_block<M: ui.tokens.RichMeasurer>(
     max_width: i64,
     m: M,
 ) -> CachedBlock {
-    let hash = block_hash(b.kind, b.runs)
-    let indent = indent_for(b.kind, options)
+    let hash = block_hash(b.kind, b.indent, b.checked, b.runs)
+    let indent = indent_for(b.kind, b.indent, options)
     let block_mw: i64 = if max_width > indent + 1i64 { max_width - indent } else { 1i64 }
     let lines: Vec<LocalLine> = []
     let runs: Vec<LocalRun> = []
@@ -243,7 +280,7 @@ priv fn layout_block<M: ui.tokens.RichMeasurer>(
             for ri in rs..re {
                 let pr = out.runs[ri]
                 if pr.is_atom || pr.is_ellipsis { continue }
-                let marks = b.marks_at(pr.byte_start.to_u64())
+                let marks = marks_covering(b, pr.byte_start.to_u64())
                 let y_rel: i64 = if ln.y < 0i64 { 0i64 } else { ln.y }
                 let py_rel: i64 = if pr.y < 0i64 { 0i64 } else { pr.y }
                 runs.push(LocalRun {
@@ -416,7 +453,7 @@ pub fn LayoutCache.refresh<M: ui.tokens.RichMeasurer>(
     let next: Vec<CachedBlock> = Vec.with_capacity(doc.blocks.len())
     for bi in 0..doc.blocks.len() {
         let b = doc.blocks[bi]
-        let hash = block_hash(b.kind, b.runs)
+        let hash = block_hash(b.kind, b.indent, b.checked, b.runs)
         let found: Option<u64> = .None
         if bi < old_n && !used[bi] && c.blocks[bi].hash == hash {
             found = .Some(bi)

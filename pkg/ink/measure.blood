@@ -18,6 +18,30 @@ pub fn is_wide_scalar(cp: u32) -> bool {
         || (cp >= 0x20000u32 && cp <= 0x3FFFD)
 }
 
+/// Combining marks, variation selectors, joiners and emoji modifiers that do not
+/// advance the pen in the built-in fallback model.
+pub fn is_zero_width_scalar(cp: u32) -> bool {
+    (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0x0483u32 && cp <= 0x0489u32)
+        || (cp >= 0x0591u32 && cp <= 0x05BDu32)
+        || cp == 0x05BFu32
+        || cp == 0x05C7u32
+        || (cp >= 0x0610u32 && cp <= 0x061Au32)
+        || (cp >= 0x064Bu32 && cp <= 0x065Fu32)
+        || (cp >= 0x06D6u32 && cp <= 0x06EDu32)
+        || (cp >= 0x0900u32 && cp <= 0x0903u32)
+        || (cp >= 0x093Au32 && cp <= 0x094Fu32)
+        || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
+        || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
+        || cp == 0x200Cu32
+        || cp == 0x200Du32
+        || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
+        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
+        || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+        || (cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32)
+        || (cp >= 0xE0100u32 && cp <= 0xE01EFu32)
+}
+
 /// Built-in scalar advance for one scalar: half an em narrow, a full em wide.
 pub fn scalar_advance(size_raw: i64, cp: u32) -> i64 {
     if is_wide_scalar(cp) { size_raw } else { size_raw / 2i64 }
@@ -36,14 +60,33 @@ pub fn scalar_metrics(size_raw: i64) -> ui.tokens.RichFontMetrics {
     }
 }
 
-/// Which paint/measurement face a `TextStyle` uses.
+/// Face slots used for regular, bold and monospace text. The defaults mirror
+/// `ui.FACE_REGULAR`, `ui.FACE_BOLD` and `ui.FACE_MONO`; apps can substitute
+/// their own host face slots (for example `ui.FACE_USER + n`).
+@derive(Copy, Eq, Hash, Show)
+pub struct FontFaces {
+    pub regular: u8 = MEASURE_FACE_REGULAR
+    pub bold: u8 = MEASURE_FACE_BOLD
+    pub mono: u8 = MEASURE_FACE_MONO
+}
+
+pub fn FontFaces.default() -> FontFaces {
+    FontFaces {}
+}
+
+/// Which paint/measurement face a `TextStyle` uses with the default face slots.
 pub fn measure_face(style: ui.tokens.TextStyle) -> u8 {
+    measure_face_with(style, FontFaces.default())
+}
+
+/// Which face a `TextStyle` uses with app-supplied face slots.
+pub fn measure_face_with(style: ui.tokens.TextStyle, faces: FontFaces) -> u8 {
     if style.font is .Mono {
-        MEASURE_FACE_MONO
+        faces.mono
     } else if style.weight >= 700u16 {
-        MEASURE_FACE_BOLD
+        faces.bold
     } else {
-        MEASURE_FACE_REGULAR
+        faces.regular
     }
 }
 
@@ -63,10 +106,25 @@ priv fn metrics_key(size_raw: i64, face: u8) -> u64 {
 pub struct MeasureTable {
     widths: Map<u64, i64>
     metrics: Map<u64, ui.tokens.RichFontMetrics>
+    faces: FontFaces
 }
 
 pub fn MeasureTable.new() -> MeasureTable {
-    MeasureTable { widths: Map.new(), metrics: Map.new() }
+    MeasureTable { widths: Map.new(), metrics: Map.new(), faces: FontFaces.default() }
+}
+
+/// Empty measurement table targeting custom regular/bold/mono face slots.
+pub fn MeasureTable.with_faces(faces: FontFaces) -> MeasureTable {
+    MeasureTable { widths: Map.new(), metrics: Map.new(), faces }
+}
+
+pub fn MeasureTable.faces(t: MeasureTable) -> FontFaces {
+    t.faces
+}
+
+/// Face slot this table measures and caches `style` under.
+pub fn MeasureTable.face_for(t: MeasureTable, style: ui.tokens.TextStyle) -> u8 {
+    measure_face_with(style, t.faces)
 }
 
 pub fn MeasureTable.has_width(t: MeasureTable, size_raw: i64, face: u8, cp: u32) -> bool {
@@ -94,9 +152,19 @@ pub fn MeasureTable.set_metrics(mut t: MeasureTable, size_raw: i64, face: u8, m:
 impl ui.tokens.RichMeasurer for MeasureTable {
     fn measure_text(t: MeasureTable, text: view str, style: ui.tokens.TextStyle) -> i64 {
         let size_raw = style.size.raw
-        let face = measure_face(style)
+        let face = measure_face_with(style, t.faces)
         let acc: i64 = 0
+        let joined = false
         for cp in text.chars() {
+            if cp == 0x200Du32 {
+                joined = true
+                continue
+            }
+            if joined {
+                joined = false
+                continue
+            }
+            if is_zero_width_scalar(cp) { continue }
             let w: i64 = match t.widths.lookup(width_key(size_raw, face, cp)) {
                 .Some(found) => found
                 .None => scalar_advance(size_raw, cp)
@@ -108,7 +176,7 @@ impl ui.tokens.RichMeasurer for MeasureTable {
 
     fn metrics(t: MeasureTable, style: ui.tokens.TextStyle) -> ui.tokens.RichFontMetrics {
         let size_raw = style.size.raw
-        let face = measure_face(style)
+        let face = measure_face_with(style, t.faces)
         match t.metrics.lookup(metrics_key(size_raw, face)) {
             .Some(m) => m
             .None => scalar_metrics(size_raw)

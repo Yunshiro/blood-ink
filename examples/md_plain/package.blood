@@ -1,0 +1,9 @@
+Package {
+    name: "md_plain"
+    version: "0.2.0"
+    entry: "md_plain.main"
+    deps: [
+        Dep { name: "ink", source: .Path { path: "../../pkg/ink" } }
+        Dep { name: "ink.markdown", source: .Path { path: "../../pkg/ink/markdown" } }
+    ]
+}

@@ -102,8 +102,8 @@ test "input_event translates pointer, key, text and IME events" {
     match move reply {
         .Send(m) => match m {
             .Ed { ev } => match ev {
-                .Down { x, y, shift } => {
-                    assert x == 1.5 && y == 2.5 && shift
+                .Down { x, y, shift, clicks } => {
+                    assert x == 1.5 && y == 2.5 && shift && clicks == 1u32
                 }
                 _ => assert false
             }
@@ -160,7 +160,7 @@ test "input_event translates pointer, key, text and IME events" {
 test "apply_editing handles pointer click and drag selection" {
     let st = ink.ui.State.new(move ink.Editor.new("hello world"), WIDTH_RAW)
     // x = 38 pt, y = 5 pt maps to byte 5 (start of " world").
-    assert ink.ui.apply_editing(mut st, .Down { x: 38.0, y: 5.0, shift: false })
+    assert ink.ui.apply_editing(mut st, .Down { x: 38.0, y: 5.0, shift: false, clicks: 1u32 })
     assert st.editor.caret == ink.Pos { block: 0, byte: 5 }
     assert st.dragging
     assert ink.ui.apply_editing(mut st, .Move { x: 78.0, y: 5.0 })
@@ -252,6 +252,120 @@ test "IME cursor and preedit selection metrics" {
     let _ = ink.ui.apply_editing(mut st, .Composing { text: "你a", caret: 99u64 })
     assert st.editor.preedit_caret == 4u64
     assert ink.ui.State.layout_height(st) == 960i64
+}
+
+test "word delete shortcuts and list enter" {
+    let opt = ui.Mods { opt: true }
+    let none = ui.Mods {}
+    let st = ink.ui.State.new(move ink.Editor.new("alpha beta"), WIDTH_RAW)
+    st.editor.set_caret(ink.Pos { block: 0, byte: 10 }, false)
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Backspace, mods: opt, repeat: false })
+    assert st.editor.plain_text() == "alpha "
+    st.editor.set_caret(ink.Pos { block: 0, byte: 0 }, false)
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Delete, mods: ui.Mods { ctrl: true }, repeat: false })
+    assert st.editor.plain_text() == " "
+
+    let runs: Vec<ink.Run> = []
+    runs.push(ink.Run { text: "item", marks: ink.Marks.none() })
+    let blocks: Vec<ink.Block> = []
+    blocks.push(ink.Block { kind: .Bullet, runs })
+    let ed = ink.Editor.new_doc(ink.Doc { blocks })
+    ed.set_caret(ink.Pos { block: 0, byte: 4 }, false)
+    let lst = ink.ui.State.new(move ed, WIDTH_RAW)
+    let _ = ink.ui.apply_editing(mut lst, .Key { key: .Enter, mods: none, repeat: false })
+    assert lst.editor.plain_text() == "item\n"
+    assert lst.editor.doc.blocks.len() == 2
+    assert lst.editor.doc.blocks[1].kind == .Bullet
+    assert lst.editor.caret == ink.Pos { block: 1, byte: 0 }
+    let _ = ink.ui.apply_editing(mut lst, .Key { key: .Enter, mods: none, repeat: false })
+    assert lst.editor.doc.blocks.len() == 2
+    assert lst.editor.doc.blocks[1].kind == .Paragraph
+    assert lst.editor.caret == ink.Pos { block: 1, byte: 0 }
+}
+
+test "theme skin and custom font faces" {
+    let dark = ui.Theme.dark()
+    let skin = ink.ui.Skin.from_theme(dark)
+    assert skin.bg == dark.bg
+    assert skin.text == dark.text
+    assert skin.muted == dark.muted
+    assert skin.accent == dark.accent
+    assert skin.code_bg == dark.surface
+    assert skin.quote_bar == dark.border
+    let faces = ink.FontFaces { regular: 16u8, bold: 17u8, mono: 18u8 }
+    let themed = ink.ui.Skin.with_fonts(skin, faces)
+    assert themed.faces == faces
+    assert themed.accent == skin.accent
+    let st = ink.ui.State.new_fonted(move ink.Editor.new("x"), 20000i64, faces)
+    assert ink.ui.State.layout_height(st) == 960i64
+}
+
+test "nested list shortcuts and task toggle" {
+    let runs: Vec<ink.Run> = []
+    runs.push(ink.Run { text: "item", marks: ink.Marks.none() })
+    let blocks: Vec<ink.Block> = []
+    blocks.push(ink.Block { kind: .Bullet, runs })
+    let ed = ink.Editor.new_doc(ink.Doc { blocks })
+    ed.set_caret(ink.Pos { block: 0, byte: 4 }, false)
+    let st = ink.ui.State.new(move ed, WIDTH_RAW)
+    let none = ui.Mods {}
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Tab, mods: none, repeat: false })
+    assert st.editor.doc.blocks[0u64].indent == 1u8
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Enter, mods: none, repeat: false })
+    assert st.editor.doc.blocks.len() == 2
+    assert st.editor.doc.blocks[1u64].kind == .Bullet && st.editor.doc.blocks[1u64].indent == 1u8
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Tab, mods: ui.Mods { shift: true }, repeat: false })
+    assert st.editor.doc.blocks[1u64].indent == 0u8
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Enter, mods: none, repeat: false })
+    assert st.editor.doc.blocks[1u64].kind == .Paragraph
+    assert st.editor.doc.blocks.len() == 2
+
+    let truns: Vec<ink.Run> = []
+    truns.push(ink.Run { text: "todo", marks: ink.Marks.none() })
+    let tblocks: Vec<ink.Block> = []
+    tblocks.push(ink.Block { kind: .Bullet, runs: truns, checked: .Some(false) })
+    let ted = ink.Editor.new_doc(ink.Doc { blocks: tblocks })
+    let tst = ink.ui.State.new(move ted, WIDTH_RAW)
+    let _ = ink.ui.apply_editing(mut tst, .Key { key: .Enter, mods: ui.Mods { cmd: true }, repeat: false })
+    assert tst.editor.doc.blocks[0u64].checked == .Some(true)
+}
+
+test "rich selection html paste and word click selection" {
+    let st = ink.ui.State.new(move ink.Editor.new("hi there"), WIDTH_RAW)
+    st.editor.set_selection(ink.Pos { block: 0, byte: 0 }, ink.Pos { block: 0, byte: 2 })
+    let _ = st.editor.toggle_mark(.Bold)
+    st.editor.set_selection(ink.Pos { block: 0, byte: 0 }, ink.Pos { block: 0, byte: 2 })
+    let _ = st.editor.set_link("https://x.test")
+    let html = ink.ui.State.selection_html(st)
+    assert html.contains("<a href=\"https://x.test\"><strong>hi</strong></a>")
+    let st2 = ink.ui.State.new(move ink.Editor.new(""), WIDTH_RAW)
+    assert ink.ui.State.paste_html(mut st2, html)
+    assert st2.editor.plain_text() == "hi"
+    assert st2.editor.doc.blocks[0u64].runs[0u64].marks.bold
+    assert st2.editor.doc.link_at(ink.Pos { block: 0, byte: 1 }) == "https://x.test"
+
+    let st3 = ink.ui.State.new(move ink.Editor.new("one two"), WIDTH_RAW)
+    let _ = ink.ui.apply_editing(mut st3, .Down { x: 1.0, y: 5.0, shift: false, clicks: 2u32 })
+    assert st3.editor.selected_text() == "one"
+    let _ = ink.ui.apply_editing(mut st3, .Up)
+    let _ = ink.ui.apply_editing(mut st3, .Down { x: 50.0, y: 5.0, shift: false, clicks: 3u32 })
+    assert st3.editor.selected_text() == "one two"
+    assert ink.ui.State.revision(st3) >= 0u64
+    assert ink.ui.State.accessibility_text(st3) == "one two"
+
+    st3.read_only = true
+    assert !ink.ui.apply_editing(mut st3, .Text { text: "x" })
+    assert st3.editor.plain_text() == "one two"
+}
+
+test "scroll caret into view and link point lookup" {
+    let st = ink.ui.State.new(move ink.Editor.new("hi"), WIDTH_RAW)
+    st.editor.set_selection(ink.Pos { block: 0, byte: 0 }, ink.Pos { block: 0, byte: 2 })
+    let _ = st.editor.set_link("https://x.test")
+    assert ink.ui.State.link_at(st, 1.0, 5.0) == "https://x.test"
+    let wide = ink.ui.State.new(move ink.Editor.new("word word word word word word word word"), 2000i64)
+    wide.editor.set_caret(ink.Pos { block: 0, byte: 39 }, false)
+    assert ink.ui.State.scroll_caret_into_view(wide, 1024i64, 0i64) > 0i64
 }
 
 test "input_event forwards composing caret" {

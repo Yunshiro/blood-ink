@@ -8,6 +8,7 @@ pub struct Marks {
     pub underline: bool = false
     pub strike: bool = false
     pub code: bool = false
+    pub math: bool = false
 }
 
 /// One toggleable inline style.
@@ -18,6 +19,7 @@ pub enum Mark {
     Underline
     Strike
     Code
+    Math
 }
 
 /// Block-level role of a paragraph or container.
@@ -29,18 +31,37 @@ pub enum BlockKind {
     Bullet
     Numbered
     Code
+    Rule
+    Image
+    Math
+}
+
+/// Whether a block kind is a list item.
+pub fn BlockKind.is_list(k: BlockKind) -> bool {
+    match k {
+        .Bullet | .Numbered => true
+        _ => false
+    }
 }
 
 /// A styled run of UTF-8 text. Runs are non-empty by convention.
+/// `link` is the target URL of a clickable link run, or "" when the run is not a link.
 pub struct Run {
     pub text: str
     pub marks: Marks
+    pub link: str = ""
 }
 
 /// A block holds inline runs; its plain text is the concatenation of run texts.
+/// `indent` is the nesting level of list and quote blocks (0 = top level).
+/// `checked` marks a task-list bullet: Some(true) done, Some(false) open.
 pub struct Block {
     pub kind: BlockKind
     pub runs: Vec<Run>
+    pub indent: u8 = 0u8
+    pub checked: Option<bool> = .None
+    /// Image source URL for `.Image` blocks; empty otherwise.
+    pub url: str = ""
 }
 
 /// A position: block index plus UTF-8 byte offset inside that block's plain text.
@@ -67,7 +88,7 @@ pub fn Marks.none() -> Marks {
 }
 
 pub fn Marks.all() -> Marks {
-    Marks { bold: true, italic: true, underline: true, strike: true, code: true }
+    Marks { bold: true, italic: true, underline: true, strike: true, code: true, math: true }
 }
 
 pub fn Marks.has(m: Marks, k: Mark) -> bool {
@@ -77,6 +98,7 @@ pub fn Marks.has(m: Marks, k: Mark) -> bool {
         .Underline => m.underline
         .Strike => m.strike
         .Code => m.code
+        .Math => m.math
     }
 }
 
@@ -87,6 +109,7 @@ pub fn Marks.with(m: Marks, k: Mark, on: bool) -> Marks {
         .Underline => Marks { underline: on, ..m }
         .Strike => Marks { strike: on, ..m }
         .Code => Marks { code: on, ..m }
+        .Math => Marks { math: on, ..m }
     }
 }
 
@@ -97,24 +120,25 @@ pub fn Marks.and(a: Marks, b: Marks) -> Marks {
         underline: a.underline && b.underline
         strike: a.strike && b.strike
         code: a.code && b.code
+        math: a.math && b.math
     }
 }
 
 pub fn Run.new(text: str, marks: Marks) -> Run {
-    Run { text: text.clone(), marks }
+    Run { text: text.clone(), marks, link: "" }
 }
 
-/// Merge adjacent non-empty runs that carry identical marks.
+/// Merge adjacent non-empty runs that carry identical marks and link targets.
 priv fn merge_runs(move runs: Vec<Run>) -> Vec<Run> {
     let res: Vec<Run> = []
     for r in move runs {
         if r.text.is_empty() { continue }
         if !res.is_empty() {
             let last_ix = res.len() - 1u64
-            if res[last_ix].marks == r.marks {
+            if res[last_ix].marks == r.marks && res[last_ix].link == r.link {
                 let merged = res[last_ix].text.clone()
                 merged.push(r.text)
-                res[last_ix] = Run { text: merged, marks: r.marks }
+                res[last_ix] = Run { text: merged, marks: r.marks, link: r.link }
                 continue
             }
         }
@@ -152,7 +176,7 @@ pub fn Selection.is_empty(s: Selection) -> bool {
 }
 
 pub fn Block.new(kind: BlockKind) -> Block {
-    Block { kind, runs: [] }
+    Block { kind, runs: [], indent: 0u8, checked: .None }
 }
 
 pub fn Block.with_text(kind: BlockKind, text: str) -> Block {
@@ -160,7 +184,7 @@ pub fn Block.with_text(kind: BlockKind, text: str) -> Block {
     if !text.is_empty() {
         runs.push(Run { text: text.clone(), marks: Marks.none() })
     }
-    Block { kind, runs }
+    Block { kind, runs, indent: 0u8, checked: .None }
 }
 
 /// Concatenated plain text of a block.
@@ -200,8 +224,14 @@ pub fn Block.marks_at(b: Block, byte: u64) -> Marks {
 }
 
 /// Replace the plain-text range `[start, end)` with `text` carrying `marks`.
-/// Offsets must fall on UTF-8 boundaries and lie within the block.
+/// Offsets must fall on UTF-8 boundaries and lie within the block. The inserted
+/// run is not a link; use `replace_range_link` to insert linked text.
 pub fn Block.replace_range(mut b: Block, start: u64, end: u64, text: str, marks: Marks) {
+    b.replace_range_link(start, end, text, marks, "")
+}
+
+/// Replace `[start, end)` and give the inserted run `link` ("" clears the link).
+pub fn Block.replace_range_link(mut b: Block, start: u64, end: u64, text: str, marks: Marks, link: str) {
     let out: Vec<Run> = []
     let off: u64 = 0
     for r in b.runs {
@@ -213,12 +243,12 @@ pub fn Block.replace_range(mut b: Block, start: u64, end: u64, text: str, marks:
         if rstart < start {
             let take = if start < rend { start - rstart } else { rlen }
             if take > 0 {
-                out.push(Run { text: r.text[0..take].clone(), marks: r.marks })
+                out.push(Run { text: r.text[0..take].clone(), marks: r.marks, link: r.link.clone() })
             }
         }
     }
     if !text.is_empty() {
-        out.push(Run { text: text.clone(), marks })
+        out.push(Run { text: text.clone(), marks, link: link.clone() })
     }
     let off2: u64 = 0
     for r in b.runs {
@@ -230,7 +260,7 @@ pub fn Block.replace_range(mut b: Block, start: u64, end: u64, text: str, marks:
         if rend > end {
             let from = if end > rstart { end - rstart } else { 0 }
             if from < rlen {
-                out.push(Run { text: r.text[from..rlen].clone(), marks: r.marks })
+                out.push(Run { text: r.text[from..rlen].clone(), marks: r.marks, link: r.link.clone() })
             }
         }
     }
@@ -251,13 +281,13 @@ pub fn Block.split_runs(b: Block, at: u64) -> (Vec<Run>, Vec<Run>) {
         if rstart < at {
             let take = if at < rend { at - rstart } else { rlen }
             if take > 0 {
-                left.push(Run { text: r.text[0..take].clone(), marks: r.marks })
+                left.push(Run { text: r.text[0..take].clone(), marks: r.marks, link: r.link.clone() })
             }
         }
         if rend > at {
             let from = if at > rstart { at - rstart } else { 0 }
             if from < rlen {
-                right.push(Run { text: r.text[from..rlen].clone(), marks: r.marks })
+                right.push(Run { text: r.text[from..rlen].clone(), marks: r.marks, link: r.link.clone() })
             }
         }
     }
@@ -277,7 +307,7 @@ pub fn Block.set_mark_range(mut b: Block, start: u64, end: u64, mark: Mark, on: 
         if rstart < start {
             let take_end = if start < rend { start } else { rend }
             if take_end > rstart {
-                out.push(Run { text: r.text[0..take_end - rstart].clone(), marks: r.marks })
+                out.push(Run { text: r.text[0..take_end - rstart].clone(), marks: r.marks, link: r.link.clone() })
             }
         }
         let in_start = if start > rstart { start } else { rstart }
@@ -286,16 +316,105 @@ pub fn Block.set_mark_range(mut b: Block, start: u64, end: u64, mark: Mark, on: 
             out.push(Run {
                 text: r.text[in_start - rstart..in_end - rstart].clone()
                 marks: r.marks.with(mark, on)
+                link: r.link.clone()
             })
         }
         if rend > end {
             let from = if end > rstart { end } else { rstart }
             if from < rend {
-                out.push(Run { text: r.text[from - rstart..rlen].clone(), marks: r.marks })
+                out.push(Run { text: r.text[from - rstart..rlen].clone(), marks: r.marks, link: r.link.clone() })
             }
         }
     }
     b.runs = merge_runs(move out)
+}
+
+/// Assign `url` (or clear the link when empty) across `[start, end)` inside one block.
+pub fn Block.set_link_range(mut b: Block, start: u64, end: u64, url: str) {
+    let out: Vec<Run> = []
+    let off: u64 = 0
+    for r in b.runs {
+        let rlen = r.text.len()
+        let rstart = off
+        let rend = off + rlen
+        off = rend
+        if rlen == 0 { continue }
+        if rstart < start {
+            let take_end = if start < rend { start } else { rend }
+            if take_end > rstart {
+                out.push(Run { text: r.text[0..take_end - rstart].clone(), marks: r.marks, link: r.link.clone() })
+            }
+        }
+        let in_start = if start > rstart { start } else { rstart }
+        let in_end = if end < rend { end } else { rend }
+        if in_end > in_start {
+            out.push(Run {
+                text: r.text[in_start - rstart..in_end - rstart].clone()
+                marks: r.marks
+                link: url.clone()
+            })
+        }
+        if rend > end {
+            let from = if end > rstart { end } else { rstart }
+            if from < rend {
+                out.push(Run { text: r.text[from - rstart..rlen].clone(), marks: r.marks, link: r.link.clone() })
+            }
+        }
+    }
+    b.runs = merge_runs(move out)
+}
+
+/// Copy the styled runs intersecting byte range `[start, end)`.
+pub fn Block.slice_runs(b: Block, start: u64, end: u64) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let off: u64 = 0
+    for r in b.runs {
+        let rlen = r.text.len()
+        let rstart = off
+        let rend = off + rlen
+        off = rend
+        if rlen == 0 { continue }
+        let a = if start > rstart { start } else { rstart }
+        let z = if end < rend { end } else { rend }
+        if z > a {
+            out.push(Run {
+                text: r.text[a - rstart..z - rstart].clone()
+                marks: r.marks
+                link: r.link.clone()
+            })
+        }
+    }
+    merge_runs(move out)
+}
+
+/// Link target of the run covering `byte` (start-inclusive, end-exclusive).
+pub fn Block.link_covering(b: Block, byte: u64) -> str {
+    let off: u64 = 0
+    for r in b.runs {
+        let rlen = r.text.len()
+        if rlen == 0 { continue }
+        if byte >= off && byte < off + rlen { return r.link.clone() }
+        off += rlen
+    }
+    ""
+}
+
+/// Link target in effect for typing at `byte`: the run to the left of the caret,
+/// or the first run when the caret is at offset zero.
+pub fn Block.link_at(b: Block, byte: u64) -> str {
+    let off: u64 = 0
+    let last = ""
+    for r in b.runs {
+        let rlen = r.text.len()
+        if rlen == 0 { continue }
+        let rend = off + rlen
+        if byte <= rend && (byte > off || off == 0) {
+            return r.link.clone()
+        }
+        off = rend
+        last = r.link.clone()
+    }
+    last
 }
 
 /// Whether every non-empty piece of `[start, end)` inside the block has `mark`.
@@ -423,9 +542,70 @@ pub fn Doc.range_text(d: Doc, sel: Selection) -> str {
 
 /// Insert text at a position without splitting blocks.
 pub fn Doc.insert_at(mut d: Doc, at: Pos, text: str, marks: Marks) {
+    d.insert_at_link(at, text, marks, "")
+}
+
+/// Insert linked text at a position without splitting blocks.
+pub fn Doc.insert_at_link(mut d: Doc, at: Pos, text: str, marks: Marks, link: str) {
     if text.is_empty() { return }
     let p = d.clamp_pos(at)
-    d.blocks[p.block].replace_range(p.byte, p.byte, text, marks)
+    d.blocks[p.block].replace_range_link(p.byte, p.byte, text, marks, link)
+}
+
+/// Link target at a position; empty when the run is not a link.
+pub fn Doc.link_at(d: Doc, p: Pos) -> str {
+    if d.blocks.is_empty() { return "" }
+    let q = d.clamp_pos(p)
+    d.blocks[q.block].link_at(q.byte)
+}
+
+/// Assign or clear the link target across a selection.
+pub fn Doc.set_link_range(mut d: Doc, sel: Selection, url: str) {
+    let s = d.clamp_selection(sel).start()
+    let e = d.clamp_selection(sel).end()
+    if s == e { return }
+    for ix in s.block..=e.block {
+        let len = d.block_len(ix)
+        let start = if ix == s.block { s.byte } else { 0 }
+        let end = if ix == e.block { e.byte } else { len }
+        if end > start {
+            d.blocks[ix].set_link_range(start, end, url)
+        }
+    }
+}
+
+/// Copy a selection into a new document, preserving marks, links and block kinds.
+pub fn Doc.slice_range(d: Doc, sel: Selection) -> Doc {
+    let c = d.clamp_selection(sel)
+    let s = c.start()
+    let e = c.end()
+    let out: Vec<Block> = []
+    if s == e || d.blocks.is_empty() {
+        out.push(Block.new(.Paragraph))
+        return Doc { blocks: out }
+    }
+    for ix in s.block..=e.block {
+        let len = d.block_len(ix)
+        let start = if ix == s.block { s.byte } else { 0 }
+        let end = if ix == e.block { e.byte } else { len }
+        if end > start {
+            let src = d.blocks[ix]
+            let runs = src.slice_runs(start, end)
+            if !runs.is_empty() {
+                out.push(Block {
+                    kind: src.kind
+                    runs
+                    indent: src.indent
+                    checked: src.checked
+                    url: src.url.clone()
+                })
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(Block.new(.Paragraph))
+    }
+    Doc { blocks: out }
 }
 
 /// Delete everything between two positions, merging blocks when they differ.
@@ -444,11 +624,13 @@ pub fn Doc.delete_range(mut d: Doc, from: Pos, to: Pos) {
     let (left, _) = left_block.split_runs(lo.byte)
     let (_, right) = right_block.split_runs(hi.byte)
     let kind = d.blocks[lo.block].kind
+    let indent = d.blocks[lo.block].indent
+    let checked = d.blocks[lo.block].checked
     let runs = left
     for r in move right {
         runs.push(move r)
     }
-    d.blocks[lo.block] = Block { kind, runs }
+    d.blocks[lo.block] = Block { kind, runs, indent, checked, url: d.blocks[lo.block].url.clone() }
     d.blocks.truncate(lo.block + 1)
 }
 
@@ -459,19 +641,25 @@ pub fn Doc.split_block(mut d: Doc, at: Pos) -> Pos {
     let blk = d.blocks[p.block].clone()
     let (left, right) = blk.split_runs(p.byte)
     let kind = blk.kind
-    d.blocks[p.block] = Block { kind, runs: left }
+    d.blocks[p.block] = Block { kind, runs: left, indent: blk.indent, checked: blk.checked, url: blk.url.clone() }
     let right_kind: BlockKind = match kind {
-        .Heading { .. } | .Quote => .Paragraph
+        .Heading { .. } | .Quote | .Rule | .Image | .Math => .Paragraph
         .Bullet => .Bullet
         .Numbered => .Numbered
         .Code => .Code
         .Paragraph => .Paragraph
     }
+    let right_indent: u8 = if right_kind.is_list() || right_kind is .Code { blk.indent } else { 0u8 }
+    let right_checked: Option<bool> = if right_kind is .Bullet && blk.checked is .Some(_) {
+        .Some(false)
+    } else {
+        .None
+    }
     let blocks: Vec<Block> = Vec.with_capacity(d.blocks.len() + 1)
     for i in 0..(p.block + 1) {
         blocks.push(d.blocks[i].clone())
     }
-    blocks.push(Block { kind: right_kind, runs: right })
+    blocks.push(Block { kind: right_kind, runs: right, indent: right_indent, checked: right_checked, url: "" })
     for i in (p.block + 1)..d.blocks.len() {
         blocks.push(d.blocks[i].clone())
     }
@@ -542,8 +730,118 @@ pub fn Doc.set_block_kind(mut d: Doc, sel: Selection, kind: BlockKind) {
     let e = c.end()
     let last = if e.byte == 0 && e.block > s.block { e.block - 1 } else { e.block }
     for ix in s.block..=last {
+        let keep_indent = kind.is_list()
+        let keep_checked = kind is .Bullet
         d.blocks[ix].kind = kind
+        if !keep_indent { d.blocks[ix].indent = 0u8 }
+        if !keep_checked { d.blocks[ix].checked = .None }
     }
+}
+
+priv fn is_word_byte_model(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b >= 0x80
+}
+
+priv fn spell_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Findings of a simple whitespace-delimited spellcheck: ASCII/alphanumeric words
+/// not appearing in `dictionary` (whitespace separates dictionary entries).
+pub fn Doc.misspelled_words(d: Doc, dictionary: str) -> Vec<Selection> {
+    let dict: Vec<str> = []
+    let dtext = dictionary
+    let di: u64 = 0
+    let dlen = dtext.len()
+    while di < dlen {
+        while di < dlen && !spell_word_byte(dtext.byte(di)) { di += 1u64 }
+        let ds = di
+        while di < dlen && spell_word_byte(dtext.byte(di)) { di += 1u64 }
+        if di > ds { dict.push(dtext[ds..di].clone()) }
+    }
+    let out: Vec<Selection> = []
+    for bi in 0..d.blocks.len() {
+        let text = d.blocks[bi].text()
+        let i: u64 = 0
+        let len = text.len()
+        while i < len {
+            while i < len && !spell_word_byte(text.byte(i)) { i += 1u64 }
+            let s = i
+            while i < len && spell_word_byte(text.byte(i)) { i += 1u64 }
+            if i > s {
+                let word = text[s..i]
+                let known = for w in dict {
+                    if w == word { break true }
+                } else { false }
+                if !known {
+                    out.push(Selection {
+                        anchor: Pos { block: bi, byte: s }
+                        caret: Pos { block: bi, byte: i }
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Word or punctuation run around `pos`, used for double-click selection.
+pub fn Doc.word_span_at(d: Doc, pos: Pos) -> Selection {
+    if d.blocks.is_empty() {
+        return Selection { anchor: Pos { block: 0, byte: 0 }, caret: Pos { block: 0, byte: 0 } }
+    }
+    let p = d.clamp_pos(pos)
+    let text = d.blocks[p.block].text()
+    let len = text.len()
+    let a = p.byte
+    if a > 0u64 && (a >= len || !is_word_byte_model(text.byte(a))) {
+        let k = a - 1u64
+        let prev = k
+        while prev > 0u64 && !text.is_char_boundary(prev) { prev -= 1u64 }
+        if is_word_byte_model(text.byte(prev)) { a = prev }
+    }
+    let cls = a < len && is_word_byte_model(text.byte(a))
+    let start = a
+    while start > 0u64 {
+        let k = start - 1u64
+        while k > 0u64 && !text.is_char_boundary(k) { k -= 1u64 }
+        if (is_word_byte_model(text.byte(k))) == cls { start = k } else { break }
+    }
+    let end = a
+    while end < len {
+        if (is_word_byte_model(text.byte(end))) != cls { break }
+        end += 1u64
+    }
+    Selection { anchor: Pos { block: p.block, byte: start }, caret: Pos { block: p.block, byte: end } }
+}
+
+/// Find `query` at or after `from` inside one block (matches do not span blocks).
+pub fn Doc.find_from(d: Doc, from: Pos, query: str) -> Option<Selection> {
+    if query.is_empty() || d.blocks.is_empty() { return .None }
+    let start = d.clamp_pos(from)
+    let ix = start.block
+    while ix < d.blocks.len() {
+        let text = d.blocks[ix].text()
+        let from_byte = if ix == start.block { start.byte } else { 0u64 }
+        if from_byte <= text.len() {
+            let found: Option<u64> = try {
+                Option.Some(text.find_from(query, from_byte)?)
+            } catch {
+                std.NotFound {} => .None
+            }
+            match found {
+                .Some(at) => {
+                    return .Some(Selection {
+                        anchor: Pos { block: ix, byte: at }
+                        caret: Pos { block: ix, byte: at + query.len() }
+                    })
+                }
+                .None => {}
+            }
+        }
+        ix += 1u64
+    }
+    .None
 }
 
 /// Step to the previous UTF-8 boundary, crossing into the previous block at offset zero.

@@ -1,0 +1,33 @@
+namespace core_tour
+
+fn print(s: str) -> bool needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(s)
+    try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let source = "# blood-ink\n\nHello **world** with *style*.\n\n- one\n- two\n\n> quoted"
+        let ed = ink.Editor.new_doc(ink.markdown.parse(source))
+
+        // Underline "world" (block 1, bytes 6..11) and add a closing paragraph.
+        ed.set_selection(ink.Pos { block: 1u64, byte: 6u64 }, ink.Pos { block: 1u64, byte: 11u64 })
+        let _ = ed.toggle_mark(.Underline)
+        let _ = ed.move_caret(.DocEnd, false)
+        let _ = ed.insert_text("\n\nEdited by core_tour.")
+
+        let markdown = ink.markdown.serialize(ed.doc)
+        let html = ink.html.serialize(ed.doc)
+        let width = 360i64 * 64i64
+        let lay = ink.layout_doc(ed.doc, width, ink.LayoutOptions.default())
+        let caret = ink.caret_box(lay, ed.doc, ed.caret)
+        let out = "${markdown}\n---\n${html}\n---\nblocks=${ed.doc.block_count()} lines=${lay.lines.len()} height=${lay.height} caret=(${caret.x}, ${caret.y})\n"
+        if !print(out) { return 1u8 }
+        0u8
+    }
+}

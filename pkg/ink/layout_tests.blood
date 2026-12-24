@@ -129,6 +129,35 @@ test "italic and code flags reach TextStyle" {
     assert s.font == .Mono
 }
 
+test "layout runs keep marks at run boundaries" {
+    let runs: Vec<ink.Run> = []
+    runs.push(ink.Run { text: "plain ", marks: ink.Marks.none() })
+    runs.push(ink.Run { text: "bold", marks: ink.Marks { bold: true } })
+    runs.push(ink.Run { text: " code", marks: ink.Marks { code: true, strike: true } })
+    let blocks: Vec<ink.Block> = []
+    blocks.push(ink.Block { kind: .Paragraph, runs })
+    let doc = ink.Doc { blocks }
+    let lay = ink.layout_with(doc, 8000i64, ink.LayoutOptions.default(), fixed())
+    assert lay.runs.len() == 3
+    assert lay.runs[0u64].byte_start == 0u32 && lay.runs[0u64].marks == ink.Marks.none()
+    assert lay.runs[1u64].byte_start == 6u32 && lay.runs[1u64].marks.bold
+    assert !lay.runs[1u64].marks.italic && !lay.runs[1u64].marks.code
+    assert lay.runs[2u64].byte_start == 11u32 && lay.runs[2u64].marks.code && lay.runs[2u64].marks.strike
+    assert !lay.runs[2u64].marks.bold
+}
+
+test "nested list indentation grows per level" {
+    let blocks: Vec<ink.Block> = []
+    blocks.push(ink.Block { kind: .Bullet, runs: [ink.Run { text: "top", marks: ink.Marks.none() }] })
+    blocks.push(ink.Block { kind: .Bullet, runs: [ink.Run { text: "deep", marks: ink.Marks.none() }], indent: 2u8, checked: .Some(true) })
+    let doc = ink.Doc { blocks }
+    let opts = ink.LayoutOptions.default()
+    let lay = ink.layout_doc(doc, 8000i64, opts)
+    assert lay.runs.len() == 2
+    assert lay.runs[0u64].x == opts.list_indent
+    assert lay.runs[1u64].x == opts.list_indent * 3i64
+}
+
 test "caret at wrapped line start uses the right line" {
     let doc = ink.Doc.from_text("aaa bbb ccc ddd eee")
     let lay = ink.layout_with(doc, 3i64 * 640i64, ink.LayoutOptions.default(), fixed())

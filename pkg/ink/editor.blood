@@ -36,6 +36,8 @@ pub struct Editor {
     pub preedit_caret: u64
     pub goal_x: i64
     pub has_goal_x: bool
+    pub group_depth: u8
+    pub group_saved: bool
 }
 
 pub fn Editor.new(text: str) -> Editor {
@@ -57,7 +59,22 @@ pub fn Editor.new_doc(doc: Doc) -> Editor {
         preedit_caret: 0u64
         goal_x: 0i64
         has_goal_x: false
+        group_depth: 0u8
+        group_saved: false
     }
+}
+
+/// Group all following edits into one undo snapshot until `end_edit` (nestable).
+pub fn Editor.begin_edit(mut e: Editor) {
+    if e.group_depth == 0u8 { e.group_saved = false }
+    if e.group_depth < 255u8 { e.group_depth += 1u8 }
+}
+
+/// Close a group opened with `begin_edit`; the outer end commits the single snapshot.
+pub fn Editor.end_edit(mut e: Editor) {
+    if e.group_depth == 0u8 { return }
+    e.group_depth -= 1u8
+    if e.group_depth == 0u8 { e.group_saved = false }
 }
 
 pub fn Editor.selection(e: Editor) -> Selection {
@@ -98,6 +115,10 @@ priv fn Editor.snapshot_of(e: Editor) -> Snapshot {
 
 priv fn Editor.push_undo(mut e: Editor) {
     if e.history_limit == 0 { return }
+    if e.group_depth > 0u8 {
+        if e.group_saved { return }
+        e.group_saved = true
+    }
     if e.undo_stack.len() >= e.history_limit {
         let kept: Vec<Snapshot> = Vec.with_capacity(e.history_limit)
         for i in 1..e.undo_stack.len() {
@@ -197,6 +218,23 @@ pub fn Editor.cut_selection(mut e: Editor) -> str {
     text
 }
 
+priv fn Editor.insert_raw(mut e: Editor, text: str, marks: Marks, link: str) {
+    let norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    let lines = norm.split("\n")
+    for i in 0..lines.len() {
+        if i > 0 {
+            e.caret = e.doc.split_block(e.caret)
+            e.anchor = e.caret
+        }
+        let line = lines[i]
+        if !line.is_empty() {
+            e.doc.insert_at_link(e.caret, line, marks, link)
+            e.caret = Pos { block: e.caret.block, byte: e.caret.byte + line.len() }
+            e.anchor = e.caret
+        }
+    }
+}
+
 /// Insert UTF-8 text at the caret, replacing any selection. Newlines split blocks.
 pub fn Editor.insert_text(mut e: Editor, text: str) -> bool {
     if text.is_empty() { return false }
@@ -207,22 +245,14 @@ pub fn Editor.insert_text(mut e: Editor, text: str) -> bool {
     } else {
         e.doc.marks_at(e.selection().start())
     }
+    let insert_link = if e.anchor == e.caret {
+        e.doc.link_at(e.caret)
+    } else {
+        e.doc.link_at(e.selection().start())
+    }
     e.push_undo()
     let _ = e.delete_selection_raw()
-    let norm = text.replace("\r\n", "\n").replace("\r", "\n")
-    let lines = norm.split("\n")
-    for i in 0..lines.len() {
-        if i > 0 {
-            e.caret = e.doc.split_block(e.caret)
-            e.anchor = e.caret
-        }
-        let line = lines[i]
-        if !line.is_empty() {
-            e.doc.insert_at(e.caret, line, insert_marks)
-            e.caret = Pos { block: e.caret.block, byte: e.caret.byte + line.len() }
-            e.anchor = e.caret
-        }
-    }
+    e.insert_raw(text, insert_marks, insert_link)
     e.after_change()
     true
 }
@@ -251,6 +281,107 @@ pub fn Editor.delete_forward(mut e: Editor) -> bool {
     if next == e.caret { return false }
     e.push_undo()
     e.doc.delete_range(e.caret, next)
+    e.after_change()
+    true
+}
+
+/// Delete the selection, or the word before the caret.
+pub fn Editor.backspace_word(mut e: Editor) -> bool {
+    if e.anchor != e.caret {
+        return e.delete_selection()
+    }
+    let prev = word_left(e.doc, e.caret)
+    if prev == e.caret { return false }
+    e.push_undo()
+    e.doc.delete_range(prev, e.caret)
+    e.anchor = prev
+    e.caret = prev
+    e.after_change()
+    true
+}
+
+/// Delete the selection, or the word after the caret.
+pub fn Editor.delete_word_forward(mut e: Editor) -> bool {
+    if e.anchor != e.caret {
+        return e.delete_selection()
+    }
+    let next = word_right(e.doc, e.caret)
+    if next == e.caret { return false }
+    e.push_undo()
+    e.doc.delete_range(e.caret, next)
+    e.after_change()
+    true
+}
+
+/// Select the word (or punctuation run) around `pos` inside its block.
+pub fn Editor.select_word_at(mut e: Editor, pos: Pos) -> bool {
+    let s = e.doc.word_span_at(pos)
+    e.set_selection(s.anchor, s.caret)
+    true
+}
+
+/// Select the whole plain text of the block containing `pos`.
+pub fn Editor.select_block_at(mut e: Editor, pos: Pos) -> bool {
+    if e.doc.blocks.is_empty() { return false }
+    let p = e.doc.clamp_pos(pos)
+    e.set_selection(Pos { block: p.block, byte: 0 }, Pos { block: p.block, byte: e.doc.block_len(p.block) })
+    true
+}
+
+/// Assign a link target across the selection (empty URL clears it).
+pub fn Editor.set_link(mut e: Editor, url: str) -> bool {
+    if e.anchor == e.caret { return false }
+    e.push_undo()
+    e.doc.set_link_range(e.selection(), url)
+    e.after_change()
+    true
+}
+
+/// Remove links from the selected range.
+pub fn Editor.clear_link(mut e: Editor) -> bool {
+    e.set_link("")
+}
+
+/// Document holding the current selection, with marks, links and block kinds.
+pub fn Editor.selected_doc(e: Editor) -> Doc {
+    e.doc.slice_range(e.selection())
+}
+
+/// Insert a rich document at the caret, replacing any selection. The first
+/// block's runs merge inline; later blocks split into new blocks carrying
+/// their kinds, indentation, task state and images.
+pub fn Editor.insert_doc(mut e: Editor, src: Doc) -> bool {
+    if src.blocks.is_empty() { return false }
+    let has_content = false
+    for b in src.blocks {
+        if !b.runs.is_empty() || b.kind is .Rule || b.kind is .Image { has_content = true }
+    }
+    if !has_content { return false }
+    e.push_undo()
+    let _ = e.delete_selection_raw()
+    let multi = src.blocks.len() > 1u64
+    for bi in 0..src.blocks.len() {
+        let sb = src.blocks[bi]
+        if bi > 0u64 {
+            e.caret = e.doc.split_block(e.caret)
+            e.anchor = e.caret
+            let ix = e.caret.block
+            e.doc.blocks[ix].kind = sb.kind
+            e.doc.blocks[ix].indent = sb.indent
+            e.doc.blocks[ix].checked = sb.checked
+            e.doc.blocks[ix].url = sb.url.clone()
+        } else if !multi && (sb.kind is .Image || sb.kind is .Rule) {
+            let ix = e.caret.block
+            e.doc.blocks[ix].kind = sb.kind
+            e.doc.blocks[ix].url = sb.url.clone()
+        }
+        for r in sb.runs {
+            if r.text.is_empty() { continue }
+            e.doc.insert_at_link(e.caret, r.text, r.marks, r.link)
+            e.caret = Pos { block: e.caret.block, byte: e.caret.byte + r.text.len() }
+            e.anchor = e.caret
+        }
+    }
     e.after_change()
     true
 }
@@ -287,6 +418,101 @@ pub fn Editor.toggle_block_kind(mut e: Editor, kind: BlockKind) -> bool {
     e.set_block_kind(kind)
 }
 
+/// Select the next match of `query` at or after the selection (wrapping to the start).
+pub fn Editor.find_next(mut e: Editor, query: str) -> bool {
+    if query.is_empty() { return false }
+    let start = if e.anchor == e.caret { e.caret } else { e.selection().end() }
+    let found: Option<Selection> = match e.doc.find_from(start, query) {
+        .Some(s) => .Some(s)
+        .None => e.doc.find_from(Pos { block: 0, byte: 0 }, query)
+    }
+    match found {
+        .Some(s) => {
+            e.set_selection(s.anchor, s.caret)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Replace the current match of `query` (or the next one) with `replacement` (one undo step).
+pub fn Editor.replace_next(mut e: Editor, query: str, replacement: str) -> bool {
+    let current_matches = e.anchor != e.caret && e.selected_text() == query
+    if !current_matches && !e.find_next(query) { return false }
+    let _ = e.insert_text(replacement)
+    true
+}
+
+/// Replace every match of `query` without rescanning inserted text (one undo step).
+pub fn Editor.replace_all(mut e: Editor, query: str, replacement: str) -> u64 {
+    if query.is_empty() { return 0u64 }
+    let count: u64 = 0
+    let cursor = Pos { block: 0, byte: 0 }
+    e.begin_edit()
+    loop {
+        match e.doc.find_from(cursor, query) {
+            .None => break
+            .Some(found) => {
+                let start = found.start()
+                let marks = e.doc.marks_at(start)
+                let link = e.doc.link_at(start)
+                e.push_undo()
+                e.doc.delete_range(found.start(), found.end())
+                e.anchor = start
+                e.caret = start
+                if !replacement.is_empty() {
+                    e.insert_raw(replacement, marks, link)
+                }
+                e.after_change()
+                count += 1u64
+                cursor = e.caret
+            }
+        }
+    }
+    e.end_edit()
+    count
+}
+
+/// Increase the caret block's list nesting level (no-op outside lists).
+pub fn Editor.indent_block(mut e: Editor) -> bool {
+    let ix = e.caret.block
+    if ix >= e.doc.blocks.len() || !e.doc.blocks[ix].kind.is_list() { return false }
+    let cur = e.doc.blocks[ix].indent
+    if cur >= 15u8 { return false }
+    e.push_undo()
+    e.doc.blocks[ix].indent = cur + 1u8
+    e.after_change()
+    true
+}
+
+/// Decrease the caret block's list nesting level (no-op outside lists at level 0).
+pub fn Editor.outdent_block(mut e: Editor) -> bool {
+    let ix = e.caret.block
+    if ix >= e.doc.blocks.len() || !e.doc.blocks[ix].kind.is_list() { return false }
+    let cur = e.doc.blocks[ix].indent
+    if cur == 0u8 { return false }
+    e.push_undo()
+    e.doc.blocks[ix].indent = cur - 1u8
+    e.after_change()
+    true
+}
+
+/// Toggle the task checkbox of the caret block when it is a task-list bullet.
+pub fn Editor.toggle_task(mut e: Editor) -> bool {
+    let ix = e.caret.block
+    if ix >= e.doc.blocks.len() { return false }
+    let checked = e.doc.blocks[ix].checked
+    match checked {
+        .Some(done) => {
+            e.push_undo()
+            e.doc.blocks[ix].checked = .Some(!done)
+            e.after_change()
+            true
+        }
+        .None => false
+    }
+}
+
 pub fn Editor.undo(mut e: Editor) -> bool {
     let prev = try { e.undo_stack.pop()? } catch { std.NotFound {} => return false }
     e.redo_stack.push(e.snapshot_of())
@@ -299,6 +525,8 @@ pub fn Editor.undo(mut e: Editor) -> bool {
     e.preedit = ""
     e.preedit_caret = 0u64
     e.has_goal_x = false
+    e.group_depth = 0u8
+    e.group_saved = false
     true
 }
 
@@ -314,6 +542,8 @@ pub fn Editor.redo(mut e: Editor) -> bool {
     e.preedit = ""
     e.preedit_caret = 0u64
     e.has_goal_x = false
+    e.group_depth = 0u8
+    e.group_saved = false
     true
 }
 

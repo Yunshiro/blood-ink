@@ -1,0 +1,54 @@
+namespace ui_editor
+
+// The smallest pkg/ui host for ink.ui: one window, one editor, one message type.
+// `Window.open` exposes the native host handle that ink.ui uses for clipboard,
+// IME candidate placement and real glyph measurement.
+
+priv const WIN_W: f32 = 640.0
+priv const WIN_H: f32 = 460.0
+priv const CONTENT_W_RAW: i64 = 592i64 * 64i64 // 640 pt minus 2 * 24 pt padding
+
+priv enum Msg {
+    Ed { ev: ink.ui.Event }
+}
+
+priv struct App {
+    st: ink.ui.State
+    host: u64
+}
+
+priv fn to_msg(e: ink.ui.Event) -> Msg {
+    Msg.Ed { ev: e.clone() }
+}
+
+priv fn draw(app: App, mut v: ui.View<Msg>) {
+    let bg = v.style(ui.Style { bg: .Some(ui.Color.srgb(24u8, 26u8, 31u8, 1.0)) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(24.0), style: bg }, |mut v| {
+        ink.ui.view(mut v, "editor", app.st, ink.ui.Skin.dark(), to_msg)
+    })
+}
+
+priv fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { ui.WindowHost } {
+    match move msg {
+        .Ed { ev } => {
+            let _ = ink.ui.apply(mut app.st, ev, app.host)
+        }
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(WIN_W, WIN_H, "ink.ui example", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if !sh.is_open() { return 2u8 }
+        defer sh.close()
+        let host = ui.Window.host_handle(sh)
+        let doc = ink.markdown.parse("# ink.ui\n\nType **here**, select text, undo with Cmd/Ctrl+Z.\n\n- drag to select\n- arrows move by visual line")
+        let ed = ink.Editor.new_doc(doc)
+        let st = ink.ui.State.new_hosted(move ed, CONTENT_W_RAW, host)
+        let scene = ui.Scene.new<Msg>(WIN_W, WIN_H)
+        let app = App { st, host }
+        ui.Window.run_with(mut sh, mut scene, mut app, 16u64, draw, on)
+        0u8
+    }
+}

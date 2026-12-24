@@ -8,6 +8,9 @@ priv fn kind_tag(k: ink.BlockKind) -> str {
         .Bullet => "-"
         .Numbered => "1"
         .Code => "c"
+        .Rule => "hr"
+        .Image => "img"
+        .Math => "math"
     }
 }
 
@@ -152,6 +155,50 @@ test "parse serialize roundtrip with editor edits" {
     assert md == "hello rich **world**"
     let back = ink.markdown.parse(md)
     assert back.blocks[0u64].text() == "hello rich world"
+}
+
+test "nested lists and task items parse and serialize" {
+    let md = "- one\n  - nested\n    - deep\n  - [x] done\n  - [ ] open\n- two\n  1. first\n  2. second"
+    let d = ink.markdown.parse(md)
+    assert d.blocks.len() == 8
+    assert d.blocks[0u64].kind == .Bullet && d.blocks[0u64].indent == 0u8
+    assert d.blocks[1u64].kind == .Bullet && d.blocks[1u64].indent == 1u8 && d.blocks[1u64].text() == "nested"
+    assert d.blocks[2u64].indent == 2u8 && d.blocks[2u64].text() == "deep"
+    assert d.blocks[3u64].indent == 1u8 && d.blocks[3u64].checked == .Some(true) && d.blocks[3u64].text() == "done"
+    assert d.blocks[4u64].indent == 1u8 && d.blocks[4u64].checked == .Some(false) && d.blocks[4u64].text() == "open"
+    assert d.blocks[5u64].indent == 0u8 && d.blocks[5u64].text() == "two"
+    assert d.blocks[6u64].kind == .Numbered && d.blocks[6u64].indent == 1u8 && d.blocks[6u64].text() == "first"
+    assert d.blocks[7u64].kind == .Numbered && d.blocks[7u64].indent == 1u8 && d.blocks[7u64].text() == "second"
+
+    let out = ink.markdown.serialize(d)
+    assert out == "- one\n  - nested\n    - deep\n  - [x] done\n  - [ ] open\n- two\n  1. first\n  2. second"
+    assert ink.markdown.serialize(ink.markdown.parse(out)) == out
+}
+
+test "links, math, images and rules parse and serialize" {
+    let md = "# H\n\nA [link **bold**](https://x.test) and $$a+b$$.\n\n![alt](img.png)\n\n---\n\n$$$$x^2$$$$"
+    let d = ink.markdown.parse(md)
+    assert d.blocks.len() == 5
+    assert d.blocks[0u64].kind == .Heading { level: 1 }
+    let linked = false
+    let bold_linked = false
+    let math = false
+    for r in d.blocks[1u64].runs {
+        if r.text == "link " && r.link == "https://x.test" { linked = true }
+        if r.text == "bold" && r.link == "https://x.test" && r.marks.bold { bold_linked = true }
+        if r.text == "a+b" && r.marks.math { math = true }
+    }
+    assert linked && bold_linked && math
+    assert d.blocks[2u64].kind == .Image && d.blocks[2u64].url == "img.png" && d.blocks[2u64].text() == "alt"
+    assert d.blocks[3u64].kind == .Rule
+    assert d.blocks[4u64].kind == .Math && d.blocks[4u64].text() == "x^2"
+    let out = ink.markdown.serialize(d)
+    assert out.contains("[link **bold**](https://x.test)")
+    assert out.contains("$$a+b$$")
+    assert out.contains("![alt](img.png)")
+    assert out.contains("\n---\n")
+    assert out.contains("$$$$x^2$$$$")
+    assert ink.markdown.serialize(ink.markdown.parse(out)) == out
 }
 
 test "crlf input normalizes" {

@@ -1,0 +1,97 @@
+namespace ink.html_tests
+
+priv fn shape(d: ink.Doc) -> str {
+    let out: str = ""
+    for b in d.blocks {
+        let tag = match b.kind {
+            .Paragraph => "p"
+            .Heading { level } => "h${level}"
+            .Quote => "q"
+            .Bullet => if b.checked is .Some(true) { "x" } else if b.checked is .Some(false) { "t" } else { "-" }
+            .Numbered => "1"
+            .Code => "c"
+            .Rule => "hr"
+            .Image => "img"
+            .Math => "math"
+        }
+        out.push("${tag}${b.indent}:${b.text()};")
+    }
+    out
+}
+
+test "parse block and inline marks" {
+    let html = "<h1>Title</h1><blockquote>quoted</blockquote><pre><code>a &lt; b\nline 2</code></pre>"
+    let d = ink.html.parse(html)
+    assert shape(d) == "h10:Title;q0:quoted;c0:a < b;c0:line 2;"
+
+    let p = ink.html.parse("<p>Hello <strong>bold</strong> and <em>italic</em> <u>under</u> <s>gone</s> <code>code</code> &amp; &lt;x&gt;</p>")
+    assert p.blocks.len() == 1
+    assert p.blocks[0u64].text() == "Hello bold and italic under gone code & <x>"
+    let bold = false
+    let italic = false
+    let underline = false
+    let strike = false
+    let code = false
+    for r in p.blocks[0u64].runs {
+        if r.text == "bold" { bold = r.marks.bold }
+        else if r.text == "italic" { italic = r.marks.italic }
+        else if r.text == "under" { underline = r.marks.underline }
+        else if r.text == "gone" { strike = r.marks.strike }
+        else if r.text == "code" { code = r.marks.code }
+    }
+    assert bold && italic && underline && strike && code
+}
+
+test "nested lists and task items parse and serialize" {
+    let html = "<ul><li>one<ul><li>nested</li><li><input type=\"checkbox\" disabled checked> done</li></ul></li><li>two</li></ul><ol><li>first</li><li>second</li></ol>"
+    let d = ink.html.parse(html)
+    assert shape(d) == "-0:one;-1:nested;x1:done;-0:two;10:first;10:second;"
+    let open = ink.html.parse("<ul><li><input type=\"checkbox\" disabled> open</li></ul>")
+    assert open.blocks[0u64].checked == .Some(false)
+    assert open.blocks[0u64].text() == "open"
+
+    let out = ink.html.serialize(d)
+    assert out.contains("<li>one<ul>\n<li>nested</li>\n<li><input type=\"checkbox\" disabled checked> done</li>\n</ul>\n</li>")
+    assert out.contains("<ol>\n<li>first</li>\n<li>second</li>\n</ol>")
+    assert ink.html.serialize(ink.html.parse(out)) == out
+}
+
+test "entities, comments and empty input" {
+    let d = ink.html.parse("<!-- skip --><p>a &amp; b &quot;c&quot;</p>")
+    assert d.blocks.len() == 1
+    assert d.blocks[0u64].text() == "a & b \"c\""
+    let e = ink.html.parse("")
+    assert e.blocks.len() == 1
+    assert e.blocks[0u64].kind == .Paragraph
+    assert ink.html.serialize(e) == "<p></p>"
+}
+
+test "links, math, rules and images parse and serialize" {
+    let html = "<p>Go <a href=\"https://x.test\"><strong>there</strong></a> and <span class=\"math\">a+b</span></p><hr><img src=\"img.png\" alt=\"alt\"><div class=\"math\">x^2</div>"
+    let d = ink.html.parse(html)
+    assert d.blocks.len() == 4
+    assert d.blocks[0u64].text() == "Go there and a+b"
+    let link_ok = false
+    let math_ok = false
+    for r in d.blocks[0u64].runs {
+        if r.text == "there" && r.link == "https://x.test" && r.marks.bold { link_ok = true }
+        if r.text == "a+b" && r.marks.math { math_ok = true }
+    }
+    assert link_ok && math_ok
+    assert d.blocks[1u64].kind == .Rule
+    assert d.blocks[2u64].kind == .Image && d.blocks[2u64].url == "img.png" && d.blocks[2u64].text() == "alt"
+    assert d.blocks[3u64].kind == .Math && d.blocks[3u64].text() == "x^2"
+    let out = ink.html.serialize(d)
+    assert out.contains("<a href=\"https://x.test\"><strong>there</strong></a>")
+    assert out.contains("<span class=\"math\">a+b</span>")
+    assert out.contains("<hr>")
+    assert out.contains("<img src=\"img.png\" alt=\"alt\">")
+    assert out.contains("<div class=\"math\">x^2</div>")
+    assert ink.html.serialize(ink.html.parse(out)) == out
+}
+
+test "serialize marks escapes text" {
+    let doc = ink.html.parse("<p><strong>bold</strong> <code>a &lt; b</code></p>")
+    let out = ink.html.serialize(doc)
+    assert out == "<p><strong>bold</strong> <code>a &lt; b</code></p>"
+}

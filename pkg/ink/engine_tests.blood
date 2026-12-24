@@ -33,6 +33,39 @@ test "measure table stores per-face widths and metrics" {
     assert ui.tokens.RichMeasurer.metrics(t, bold).ascent == 716i64
 }
 
+test "measure table skips combining marks and ZWJ clusters" {
+    assert ink.is_zero_width_scalar(0x0301u32)
+    assert ink.is_zero_width_scalar(0x200Du32)
+    assert !ink.is_zero_width_scalar('a')
+    let combining: Vec<u8> = [101u8, 204u8, 129u8]
+    let s = std.text.from_utf8(combining) ?? ""
+    let style = ui.tokens.TextStyle.default()
+    let t = ink.MeasureTable.new()
+    assert ui.tokens.RichMeasurer.measure_text(t, "e", style) == 448i64
+    assert ui.tokens.RichMeasurer.measure_text(t, s, style) == 448i64
+    let zwj_bytes: Vec<u8> = [97u8, 226u8, 128u8, 141u8, 98u8]
+    let zwj = std.text.from_utf8(zwj_bytes) ?? ""
+    assert ui.tokens.RichMeasurer.measure_text(t, zwj, style) == 448i64
+}
+
+test "measure table uses custom face slots" {
+    let faces = ink.FontFaces { regular: 16u8, bold: 17u8, mono: 18u8 }
+    let t = ink.MeasureTable.with_faces(faces)
+    let style = ui.tokens.TextStyle.default()
+    let bold = ui.tokens.TextStyle { weight: 700u16 }
+    let mono = ui.tokens.TextStyle { font: .Mono }
+    assert t.faces() == faces
+    assert t.face_for(style) == 16u8
+    assert t.face_for(bold) == 17u8
+    assert t.face_for(mono) == 18u8
+    assert t.set_width(896i64, 16u8, 97u32, 500i64)
+    assert t.set_width(896i64, 17u8, 97u32, 520i64)
+    assert t.set_width(896i64, 18u8, 97u32, 300i64)
+    assert ui.tokens.RichMeasurer.measure_text(t, "a", style) == 500i64
+    assert ui.tokens.RichMeasurer.measure_text(t, "a", bold) == 520i64
+    assert ui.tokens.RichMeasurer.measure_text(t, "a", mono) == 300i64
+}
+
 test "layout cache matches the uncached layout" {
     let doc = ink.Doc.from_text("hello world\n\n- item")
     let opts = ink.LayoutOptions.default()

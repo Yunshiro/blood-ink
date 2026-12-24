@@ -1,0 +1,10 @@
+Package {
+    name: "core_tour"
+    version: "0.2.0"
+    entry: "core_tour.main"
+    deps: [
+        Dep { name: "ink", source: .Path { path: "../../pkg/ink" } }
+        Dep { name: "ink.markdown", source: .Path { path: "../../pkg/ink/markdown" } }
+        Dep { name: "ink.html", source: .Path { path: "../../pkg/ink/html" } }
+    ]
+}
