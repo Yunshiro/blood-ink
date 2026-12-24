@@ -374,16 +374,25 @@ pub fn parse(content: str) -> ink.Doc {
         let lvl = indent_level(lines[i])
         let header_cells = table_cells(trimmed)
         if trimmed.contains("|") && i + 1u64 < lines.len() && is_table_sep(lines[i + 1u64], header_cells.len()) {
-            let rows: Vec<Vec<str>> = []
-            rows.push(header_cells)
+            let rows: Vec<Vec<Vec<ink.Run>>> = []
+            let head_runs: Vec<Vec<ink.Run>> = []
+            for c in header_cells {
+                head_runs.push(parse_inline(c))
+            }
+            rows.push(head_runs)
             i += 2u64
             while i < lines.len() {
                 let row_line = lines[i].trim()
                 if row_line.is_empty() || !row_line.contains("|") { break }
-                rows.push(table_cells(row_line))
+                let cells = table_cells(row_line)
+                let row_runs: Vec<Vec<ink.Run>> = []
+                for c in cells {
+                    row_runs.push(parse_inline(c))
+                }
+                rows.push(row_runs)
                 i += 1u64
             }
-            blocks.push(ink.Block.table_from_rows(rows))
+            blocks.push(ink.Block.table_from_runs_rows(rows))
             continue
         }
         if is_rule(trimmed) {
@@ -535,20 +544,20 @@ pub fn serialize(doc: ink.Doc) -> str {
                 for k in 0..16u64 { nums[k] = 0u64 }
             }
             .Table => {
-                let rows = b.table_rows()
-                for ri in 0..rows.len() {
-                    let cells = rows[ri]
+                let tbl = b.table_model()
+                for ri in 0..tbl.rows.len() {
+                    let cells = tbl.rows[ri].cells
                     out.push("|")
-                    for c in cells {
+                    for ci in 0..cells.len() {
                         out.push(" ")
-                        out.push(ink.table_escape_cell(c))
+                        let cell_md = serialize_inline(cells[ci].runs.clone())
+                        out.push(ink.table_escape_cell(cell_md))
                         out.push(" |")
                     }
                     out.push("\n")
                     if ri == 0u64 {
                         out.push("|")
-                        for c in cells {
-                            let _ = c
+                        for _ in 0..cells.len() {
                             out.push(" --- |")
                         }
                         out.push("\n")

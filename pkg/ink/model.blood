@@ -57,6 +57,8 @@ pub struct Run {
 /// A block holds inline runs; its plain text is the concatenation of run texts.
 /// `indent` is the nesting level of list and quote blocks (0 = top level).
 /// `checked` marks a task-list bullet: Some(true) done, Some(false) open.
+/// `table` holds the structured grid for `.Table` blocks; `runs` is empty then
+/// and the table model is authoritative.
 @derive(Eq)
 pub struct Block {
     pub kind: BlockKind
@@ -65,13 +67,37 @@ pub struct Block {
     pub checked: Option<bool> = .None
     /// Image source URL for `.Image` blocks; empty otherwise.
     pub url: str = ""
+    /// Structured rows/cells for `.Table` blocks.
+    pub table: Option<Table> = .None
+}
+
+/// One table cell: styled inline runs, addressed by a `Pos` with row/col.
+@derive(Eq)
+pub struct TableCell {
+    pub runs: Vec<Run>
+}
+
+/// One table row: a list of cells.
+@derive(Eq)
+pub struct TableRow {
+    pub cells: Vec<TableCell>
+}
+
+/// A table grid with independent rows and cells.
+@derive(Eq)
+pub struct Table {
+    pub rows: Vec<TableRow>
 }
 
 /// A position: block index plus UTF-8 byte offset inside that block's plain text.
+/// For `.Table` blocks, `row` and `col` select the cell and `byte` is the offset
+/// inside that cell's plain text. Non-table positions keep `row == 0` and `col == 0`.
 @derive(Copy, Eq, Hash, Show)
 pub struct Pos {
     pub block: u64
     pub byte: u64
+    pub row: u64 = 0
+    pub col: u64 = 0
 }
 
 /// A selection with a fixed anchor and a moving caret.
@@ -151,12 +177,25 @@ priv fn merge_runs(move runs: Vec<Run>) -> Vec<Run> {
     res
 }
 
-pub fn Pos.le(a: Pos, b: Pos) -> bool {
-    a.block < b.block || (a.block == b.block && a.byte <= b.byte)
+pub fn Pos.lt(a: Pos, b: Pos) -> bool {
+    if a.block != b.block { return a.block < b.block }
+    if a.row != b.row { return a.row < b.row }
+    if a.col != b.col { return a.col < b.col }
+    a.byte < b.byte
 }
 
-pub fn Pos.lt(a: Pos, b: Pos) -> bool {
-    a.block < b.block || (a.block == b.block && a.byte < b.byte)
+pub fn Pos.le(a: Pos, b: Pos) -> bool {
+    a.lt(b) || a == b
+}
+
+/// Copy of `p` with a new byte offset inside the same block/cell.
+pub fn Pos.with_byte(p: Pos, byte: u64) -> Pos {
+    Pos { block: p.block, row: p.row, col: p.col, byte }
+}
+
+/// Start of a cell inside the same block.
+pub fn Pos.with_cell(p: Pos, row: u64, col: u64) -> Pos {
+    Pos { block: p.block, row, col, byte: 0u64 }
 }
 
 pub fn Pos.min(a: Pos, b: Pos) -> Pos {
@@ -244,36 +283,241 @@ pub fn table_parse_cells(line: str) -> Vec<str> {
     out
 }
 
-/// Build a table block from rows of cell text. Pipes, backslashes and newlines
-/// inside cells are escaped in the block's flat text representation.
-pub fn Block.table_from_rows(rows: Vec<Vec<str>>) -> Block {
-    let text: str = ""
-    for r in 0..rows.len() {
-        if r > 0u64 { text.push("\n") }
-        for c in 0..rows[r].len() {
-            if c > 0u64 { text.push(" | ") }
-            text.push(table_escape_cell(rows[r][c]))
-        }
-    }
-    let runs: Vec<Run> = []
-    if !text.is_empty() {
-        runs.push(Run { text, marks: Marks.none(), link: "" })
-    }
-    Block { kind: .Table, runs }
-}
-
-/// Split a table block into rows and trimmed, unescaped cells.
-pub fn Block.table_rows(b: Block) -> Vec<Vec<str>> {
-    let out: Vec<Vec<str>> = []
-    let text = b.text()
-    for line in text.split("\n") {
-        out.push(table_parse_cells(line))
+pub fn TableCell.text(c: TableCell) -> str {
+    let out: str = ""
+    for r in c.runs {
+        if !r.text.is_empty() { out.push(r.text) }
     }
     out
 }
 
-/// Concatenated plain text of a block.
-pub fn Block.text(b: Block) -> str {
+pub fn TableCell.len(c: TableCell) -> u64 {
+    let n: u64 = 0
+    for r in c.runs {
+        n += r.text.len()
+    }
+    n
+}
+
+pub fn TableCell.from_text(text: str) -> TableCell {
+    let runs: Vec<Run> = []
+    if !text.is_empty() {
+        runs.push(Run { text: text.clone(), marks: Marks.none(), link: "" })
+    }
+    TableCell { runs }
+}
+
+pub fn Table.empty() -> Table {
+    Table { rows: [] }
+}
+
+/// Build a rectangular table of `rows` x `cols` empty cells (minimum 1x1).
+pub fn Table.with_size(rows: u64, cols: u64) -> Table {
+    let nr = if rows < 1u64 { 1u64 } else { rows }
+    let nc = if cols < 1u64 { 1u64 } else { cols }
+    let tr: Vec<TableRow> = []
+    for _ in 0..nr {
+        let cells: Vec<TableCell> = []
+        for _ in 0..nc {
+            cells.push(TableCell { runs: [] })
+        }
+        tr.push(TableRow { cells })
+    }
+    Table { rows: tr }
+}
+
+pub fn Table.row_count(t: Table) -> u64 {
+    t.rows.len()
+}
+
+/// Widest row in cells.
+pub fn Table.col_count(t: Table) -> u64 {
+    let max: u64 = 0
+    for r in t.rows {
+        if r.cells.len() > max { max = r.cells.len() }
+    }
+    max
+}
+
+pub fn Table.cell_text(t: Table, row: u64, col: u64) -> str {
+    if row >= t.rows.len() { return "" }
+    let cells = t.rows[row].cells
+    if col >= cells.len() { return "" }
+    cells[col].text()
+}
+
+pub fn Table.cell_runs(t: Table, row: u64, col: u64) -> Vec<Run> {
+    if row >= t.rows.len() { return [] }
+    let cells = t.rows[row].cells
+    if col >= cells.len() { return [] }
+    cells[col].runs.clone()
+}
+
+/// Legacy flat text form: rows joined by newlines, cells by " | " with escaping.
+pub fn Table.flat_text(t: Table) -> str {
+    let out: str = ""
+    for r in 0..t.rows.len() {
+        if r > 0u64 { out.push("\n") }
+        let cells = t.rows[r].cells
+        for c in 0..cells.len() {
+            if c > 0u64 { out.push(" | ") }
+            out.push(table_escape_cell(cells[c].text()))
+        }
+    }
+    out
+}
+
+/// Build a table from plain text rows, padding shorter rows.
+pub fn Table.from_flat_rows(rows: Vec<Vec<str>>) -> Table {
+    let nr0 = rows.len()
+    let nr = if nr0 < 1u64 { 1u64 } else { nr0 }
+    let nc0: u64 = 0
+    for r in 0..nr0 {
+        if rows[r].len() > nc0 { nc0 = rows[r].len() }
+    }
+    let nc = if nc0 < 1u64 { 1u64 } else { nc0 }
+    let tr: Vec<TableRow> = []
+    for r in 0..nr {
+        let cells: Vec<TableCell> = []
+        for c in 0..nc {
+            let text = if r < nr0 && c < rows[r].len() { rows[r][c].clone() } else { "" }
+            cells.push(TableCell.from_text(text))
+        }
+        tr.push(TableRow { cells })
+    }
+    Table { rows: tr }
+}
+
+/// Parse the escaped flat representation into a table model.
+pub fn Table.from_flat_text(text: str) -> Table {
+    let rows: Vec<Vec<str>> = []
+    for line in text.split("\n") {
+        rows.push(table_parse_cells(line))
+    }
+    Table.from_flat_rows(rows)
+}
+
+/// Insert an empty row at `at` (clamped to 0..=row_count).
+pub fn Table.insert_row(mut t: Table, at: u64) {
+    let cols = t.col_count()
+    let nc = if cols < 1u64 { 1u64 } else { cols }
+    let cells: Vec<TableCell> = []
+    for _ in 0..nc { cells.push(TableCell { runs: [] }) }
+    let pos = if at > t.rows.len() { t.rows.len() } else { at }
+    let next: Vec<TableRow> = []
+    for i in 0..t.rows.len() {
+        if i == pos { next.push(TableRow { cells: cells.clone() }) }
+        let src_cells = t.rows[i].cells
+        let row_cells: Vec<TableCell> = []
+        for c in 0..src_cells.len() {
+            row_cells.push(TableCell { runs: src_cells[c].runs.clone() })
+        }
+        next.push(TableRow { cells: row_cells })
+    }
+    if pos >= t.rows.len() {
+        next.push(TableRow { cells })
+    }
+    t.rows = next
+}
+
+/// Remove row `at`; refuses to remove the last remaining row.
+pub fn Table.remove_row(mut t: Table, at: u64) -> bool {
+    if at >= t.rows.len() || t.rows.len() <= 1u64 { return false }
+    let next: Vec<TableRow> = []
+    for i in 0..t.rows.len() {
+        if i == at { continue }
+        let src_cells = t.rows[i].cells
+        let row_cells: Vec<TableCell> = []
+        for c in 0..src_cells.len() {
+            row_cells.push(TableCell { runs: src_cells[c].runs.clone() })
+        }
+        next.push(TableRow { cells: row_cells })
+    }
+    t.rows = next
+    true
+}
+
+/// Insert an empty column at `at` (clamped to 0..=col_count).
+pub fn Table.insert_col(mut t: Table, at: u64) {
+    let cols = t.col_count()
+    let nc = if cols < 1u64 { 1u64 } else { cols }
+    let pos = if at > nc { nc } else { at }
+    let next: Vec<TableRow> = []
+    for i in 0..t.rows.len() {
+        let src = t.rows[i].cells
+        let cells: Vec<TableCell> = []
+        for c in 0..(nc + 1u64) {
+            if c == pos {
+                cells.push(TableCell { runs: [] })
+            } else {
+                let src_ix = if c < pos { c } else { c - 1u64 }
+                if src_ix < src.len() {
+                    cells.push(TableCell { runs: src[src_ix].runs.clone() })
+                } else {
+                    cells.push(TableCell { runs: [] })
+                }
+            }
+        }
+        next.push(TableRow { cells })
+    }
+    t.rows = next
+}
+
+/// Remove column `at`; refuses to remove the last remaining column.
+pub fn Table.remove_col(mut t: Table, at: u64) -> bool {
+    let cols = t.col_count()
+    if cols <= 1u64 || at >= cols { return false }
+    let next: Vec<TableRow> = []
+    for i in 0..t.rows.len() {
+        let src = t.rows[i].cells
+        let cells: Vec<TableCell> = []
+        for c in 0..src.len() {
+            if c == at { continue }
+            cells.push(TableCell { runs: src[c].runs.clone() })
+        }
+        next.push(TableRow { cells })
+    }
+    t.rows = next
+    true
+}
+
+/// Build a table block from rows of cell text. Pipes, backslashes and newlines
+/// inside cells are escaped in the block's flat text representation.
+pub fn Block.table_from_rows(rows: Vec<Vec<str>>) -> Block {
+    Block { kind: .Table, runs: [], table: .Some(Table.from_flat_rows(rows)) }
+}
+
+/// Build a table block from rows of rich cell runs, padding shorter rows.
+pub fn Block.table_from_runs_rows(rows: Vec<Vec<Vec<Run>>>) -> Block {
+    let nr0 = rows.len()
+    let nr = if nr0 < 1u64 { 1u64 } else { nr0 }
+    let nc0: u64 = 0
+    for r in 0..nr0 {
+        if rows[r].len() > nc0 { nc0 = rows[r].len() }
+    }
+    let nc = if nc0 < 1u64 { 1u64 } else { nc0 }
+    let tr: Vec<TableRow> = []
+    for r in 0..nr {
+        let cells: Vec<TableCell> = []
+        for c in 0..nc {
+            let runs: Vec<Run> = if r < nr0 && c < rows[r].len() {
+                rows[r][c].clone()
+            } else {
+                []
+            }
+            cells.push(TableCell { runs })
+        }
+        tr.push(TableRow { cells })
+    }
+    Block { kind: .Table, runs: [], table: .Some(Table { rows: tr }) }
+}
+
+/// Build a table block around an existing table model.
+pub fn Block.with_table(table: Table) -> Block {
+    Block { kind: .Table, runs: [], table: .Some(table.clone()) }
+}
+
+priv fn block_runs_text(b: Block) -> str {
     let out: str = ""
     for r in b.runs {
         if !r.text.is_empty() { out.push(r.text) }
@@ -281,8 +525,72 @@ pub fn Block.text(b: Block) -> str {
     out
 }
 
+/// Structured table model for a table block; legacy flat content is upgraded.
+pub fn Block.table_model(b: Block) -> Table {
+    match b.table {
+        .Some(t) => t.clone()
+        .None => Table.from_flat_text(block_runs_text(b))
+    }
+}
+
+/// Replace a table block's structured model.
+pub fn Block.set_table_model(mut b: Block, table: Table) {
+    b.kind = .Table
+    b.runs = []
+    b.table = .Some(table.clone())
+}
+
+/// Plain cell text of a table block (empty when not a table).
+pub fn Block.table_cell_text(b: Block, row: u64, col: u64) -> str {
+    match b.table {
+        .Some(t) => t.cell_text(row, col)
+        .None => Table.from_flat_text(block_runs_text(b)).cell_text(row, col)
+    }
+}
+
+/// Link target covering `byte` inside one table cell.
+pub fn Block.table_link_covering(b: Block, row: u64, col: u64, byte: u64) -> str {
+    let runs = match b.table {
+        .Some(t) => t.cell_runs(row, col)
+        .None => Table.from_flat_text(block_runs_text(b)).cell_runs(row, col)
+    }
+    runs_block(runs).link_covering(byte)
+}
+
+priv fn runs_block(runs: Vec<Run>) -> Block {
+    Block { kind: .Paragraph, runs: runs.clone() }
+}
+
+/// Split a table block into rows and trimmed, unescaped cells.
+pub fn Block.table_rows(b: Block) -> Vec<Vec<str>> {
+    let t = b.table_model()
+    let out: Vec<Vec<str>> = []
+    for r in 0..t.rows.len() {
+        let cells: Vec<str> = []
+        for c in 0..t.rows[r].cells.len() {
+            cells.push(t.rows[r].cells[c].text())
+        }
+        out.push(cells)
+    }
+    out
+}
+
+/// Concatenated plain text of a block.
+pub fn Block.text(b: Block) -> str {
+    if b.kind is .Table {
+        match b.table {
+            .Some(t) => return t.flat_text()
+            .None => {}
+        }
+    }
+    block_runs_text(b)
+}
+
 /// Plain text length in UTF-8 bytes.
 pub fn Block.len(b: Block) -> u64 {
+    if b.kind is .Table {
+        return b.text().len()
+    }
     let n: u64 = 0
     for r in b.runs {
         n += r.text.len()
@@ -586,41 +894,212 @@ pub fn Doc.block_len(d: Doc, ix: u64) -> u64 {
     d.blocks[ix].len()
 }
 
+/// Whether block `ix` is a structured table block.
+pub fn Doc.is_table_block(d: Doc, ix: u64) -> bool {
+    if ix >= d.blocks.len() { return false }
+    d.blocks[ix].kind is .Table && d.blocks[ix].table is .Some(_)
+}
+
 /// Clamp a position into the document and snap it to a UTF-8 boundary.
 pub fn Doc.clamp_pos(d: Doc, p: Pos) -> Pos {
-    if d.blocks.is_empty() { return Pos { block: 0, byte: 0 } }
+    if d.blocks.is_empty() { return Pos { block: 0, byte: 0, row: 0, col: 0 } }
     let last = d.blocks.len() - 1
     let block = if p.block > last { last } else { p.block }
-    let text = d.blocks[block].text()
+    let b = d.blocks[block]
+    if b.kind is .Table {
+        match b.table {
+            .Some(t) => {
+                if t.rows.len() == 0 {
+                    return Pos { block, byte: 0, row: 0, col: 0 }
+                }
+                let row = if p.row >= t.rows.len() { t.rows.len() - 1 } else { p.row }
+                let cells = t.rows[row].cells
+                if cells.len() == 0 {
+                    return Pos { block, byte: 0, row, col: 0 }
+                }
+                let col = if p.col >= cells.len() { cells.len() - 1 } else { p.col }
+                let text = cells[col].text()
+                let len = text.len()
+                let byte = if p.byte > len { len } else { p.byte }
+                return Pos { block, row, col, byte: text.floor_char_boundary(byte) }
+            }
+            .None => {}
+        }
+    }
+    let text = b.text()
     let len = text.len()
     let byte = if p.byte > len { len } else { p.byte }
-    Pos { block, byte: text.floor_char_boundary(byte) }
+    Pos { block, byte: text.floor_char_boundary(byte), row: 0, col: 0 }
 }
 
 pub fn Doc.clamp_selection(d: Doc, s: Selection) -> Selection {
     Selection { anchor: d.clamp_pos(s.anchor), caret: d.clamp_pos(s.caret) }
 }
 
+/// Text of the block or table cell containing `p`.
+pub fn Doc.text_at(d: Doc, p: Pos) -> str {
+    if d.blocks.is_empty() { return "" }
+    let q = d.clamp_pos(p)
+    let b = d.blocks[q.block]
+    if b.kind is .Table {
+        match b.table {
+            .Some(t) => return t.cell_text(q.row, q.col)
+            .None => {}
+        }
+    }
+    b.text()
+}
+
+/// First position of block `ix` (first cell of a table).
+pub fn Doc.block_start_pos(d: Doc, block: u64) -> Pos {
+    if d.blocks.is_empty() { return Pos { block: 0, byte: 0, row: 0, col: 0 } }
+    let ix = if block >= d.blocks.len() { d.blocks.len() - 1 } else { block }
+    Pos { block: ix, byte: 0, row: 0, col: 0 }
+}
+
+/// Last position of block `ix` (last cell end of a table).
+pub fn Doc.block_end_pos(d: Doc, block: u64) -> Pos {
+    if d.blocks.is_empty() { return Pos { block: 0, byte: 0, row: 0, col: 0 } }
+    let ix = if block >= d.blocks.len() { d.blocks.len() - 1 } else { block }
+    let b = d.blocks[ix]
+    if b.kind is .Table {
+        match b.table {
+            .Some(t) => {
+                if t.rows.len() > 0 {
+                    let r = t.rows.len() - 1
+                    let cells = t.rows[r].cells
+                    if cells.len() > 0 {
+                        let c = cells.len() - 1
+                        let len = cells[c].text().len()
+                        return Pos { block: ix, row: r, col: c, byte: len }
+                    }
+                    return Pos { block: ix, row: r, col: 0, byte: 0 }
+                }
+                return Pos { block: ix, row: 0, col: 0, byte: 0 }
+            }
+            .None => {}
+        }
+    }
+    Pos { block: ix, row: 0, col: 0, byte: d.block_len(ix) }
+}
+
+/// Last position of the whole document.
+pub fn Doc.end_pos(d: Doc) -> Pos {
+    if d.blocks.is_empty() { return Pos { block: 0, byte: 0, row: 0, col: 0 } }
+    d.block_end_pos(d.blocks.len() - 1)
+}
+
+priv fn Doc.cell_runs_at(d: Doc, block: u64, row: u64, col: u64) -> Vec<Run> {
+    if block >= d.blocks.len() { return [] }
+    match d.blocks[block].table {
+        .Some(t) => {
+            if row < t.rows.len() && col < t.rows[row].cells.len() {
+                t.rows[row].cells[col].runs.clone()
+            } else {
+                []
+            }
+        }
+        .None => []
+    }
+}
+
+priv fn Doc.set_cell_runs_at(mut d: Doc, block: u64, row: u64, col: u64, runs: Vec<Run>) {
+    if block >= d.blocks.len() { return }
+    let t = match d.blocks[block].table {
+        .Some(t0) => t0.clone()
+        .None => return
+    }
+    if row < t.rows.len() && col < t.rows[row].cells.len() {
+        t.rows[row].cells[col].runs = runs.clone()
+        d.blocks[block].table = .Some(t)
+    }
+}
+
 /// Marks for typing at a position.
 pub fn Doc.marks_at(d: Doc, p: Pos) -> Marks {
     let q = d.clamp_pos(p)
+    if d.is_table_block(q.block) {
+        let blk = runs_block(d.cell_runs_at(q.block, q.row, q.col))
+        return blk.marks_at(q.byte)
+    }
     d.blocks[q.block].marks_at(q.byte)
 }
 
-/// Plain text inside a selection, with `\n` between blocks.
-pub fn Doc.range_text(d: Doc, sel: Selection) -> str {
-    let s = sel.start()
-    let e = sel.end()
-    let out: str = ""
+@derive(Copy)
+priv struct Seg {
+    block: u64
+    row: u64
+    col: u64
+    start: u64
+    end: u64
+}
+
+/// Split a clamped selection into per-cell/per-block segments.
+priv fn selection_segments(d: Doc, s: Pos, e: Pos) -> Vec<Seg> {
+    let out: Vec<Seg> = []
     if s == e || d.blocks.is_empty() { return out }
     for ix in s.block..=e.block {
-        let text = d.blocks[ix].text()
-        let a = if ix == s.block { s.byte } else { 0 }
-        let b = if ix == e.block { e.byte } else { text.len() }
-        if b > a {
-            if ix > s.block { out.push("\n") }
-            out.push(text[a..b])
+        if ix >= d.blocks.len() { break }
+        let b = d.blocks[ix]
+        if b.kind is .Table {
+            let t = b.table_model()
+            for r in 0..t.rows.len() {
+                let cells = t.rows[r].cells
+                for c in 0..cells.len() {
+                    let cell_len = cells[c].text().len()
+                    let cell_first = Pos { block: ix, row: r, col: c, byte: 0 }
+                    let cell_last = Pos { block: ix, row: r, col: c, byte: cell_len }
+                    if !cell_first.lt(e) || !s.lt(cell_last) { continue }
+                    let start = if s.block == ix && s.row == r && s.col == c { s.byte } else { 0u64 }
+                    let end = if e.block == ix && e.row == r && e.col == c { e.byte } else { cell_len }
+                    if end > start {
+                        out.push(Seg { block: ix, row: r, col: c, start, end })
+                    }
+                }
+            }
+        } else {
+            let len = d.block_len(ix)
+            let start = if ix == s.block { s.byte } else { 0u64 }
+            let end = if ix == e.block { e.byte } else { len }
+            if end > start {
+                out.push(Seg { block: ix, row: 0, col: 0, start, end })
+            }
         }
+    }
+    out
+}
+
+/// Plain text inside a selection, with `\n` between blocks and `\t` between cells.
+pub fn Doc.range_text(d: Doc, sel: Selection) -> str {
+    let c = d.clamp_selection(sel)
+    let s = c.start()
+    let e = c.end()
+    let out: str = ""
+    if s == e || d.blocks.is_empty() { return out }
+    let segs = selection_segments(d, s, e)
+    let first = true
+    let prev_block: u64 = 0
+    let prev_row: u64 = 0
+    for seg in segs {
+        if !first {
+            if seg.block == prev_block && d.is_table_block(seg.block) {
+                if seg.row != prev_row { out.push("\n") } else { out.push("\t") }
+            } else {
+                out.push("\n")
+            }
+        }
+        let b = d.blocks[seg.block]
+        if b.kind is .Table {
+            let t = b.table_model()
+            let text = t.cell_text(seg.row, seg.col)
+            out.push(text[seg.start..seg.end])
+        } else {
+            let text = b.text()
+            out.push(text[seg.start..seg.end])
+        }
+        first = false
+        prev_block = seg.block
+        prev_row = seg.row
     }
     out
 }
@@ -634,6 +1113,13 @@ pub fn Doc.insert_at(mut d: Doc, at: Pos, text: str, marks: Marks) {
 pub fn Doc.insert_at_link(mut d: Doc, at: Pos, text: str, marks: Marks, link: str) {
     if text.is_empty() { return }
     let p = d.clamp_pos(at)
+    if d.is_table_block(p.block) {
+        let blk = runs_block(d.cell_runs_at(p.block, p.row, p.col))
+        blk.replace_range_link(p.byte, p.byte, text, marks, link)
+        let runs = blk.runs.clone()
+        d.set_cell_runs_at(p.block, p.row, p.col, runs)
+        return
+    }
     d.blocks[p.block].replace_range_link(p.byte, p.byte, text, marks, link)
 }
 
@@ -641,20 +1127,28 @@ pub fn Doc.insert_at_link(mut d: Doc, at: Pos, text: str, marks: Marks, link: st
 pub fn Doc.link_at(d: Doc, p: Pos) -> str {
     if d.blocks.is_empty() { return "" }
     let q = d.clamp_pos(p)
+    if d.is_table_block(q.block) {
+        let blk = runs_block(d.cell_runs_at(q.block, q.row, q.col))
+        return blk.link_at(q.byte)
+    }
     d.blocks[q.block].link_at(q.byte)
 }
 
 /// Assign or clear the link target across a selection.
 pub fn Doc.set_link_range(mut d: Doc, sel: Selection, url: str) {
-    let s = d.clamp_selection(sel).start()
-    let e = d.clamp_selection(sel).end()
+    let c = d.clamp_selection(sel)
+    let s = c.start()
+    let e = c.end()
     if s == e { return }
-    for ix in s.block..=e.block {
-        let len = d.block_len(ix)
-        let start = if ix == s.block { s.byte } else { 0 }
-        let end = if ix == e.block { e.byte } else { len }
-        if end > start {
-            d.blocks[ix].set_link_range(start, end, url)
+    let segs = selection_segments(d, s, e)
+    for seg in segs {
+        if d.is_table_block(seg.block) {
+            let blk = runs_block(d.cell_runs_at(seg.block, seg.row, seg.col))
+            blk.set_link_range(seg.start, seg.end, url)
+            let runs = blk.runs.clone()
+            d.set_cell_runs_at(seg.block, seg.row, seg.col, runs)
+        } else {
+            d.blocks[seg.block].set_link_range(seg.start, seg.end, url)
         }
     }
 }
@@ -670,11 +1164,44 @@ pub fn Doc.slice_range(d: Doc, sel: Selection) -> Doc {
         return Doc { blocks: out }
     }
     for ix in s.block..=e.block {
+        if ix >= d.blocks.len() { break }
+        let src = d.blocks[ix]
+        if src.kind is .Table {
+            let t = src.table_model()
+            let nc0 = t.col_count()
+            let nc = if nc0 < 1u64 { 1u64 } else { nc0 }
+            let built: Vec<Vec<Vec<Run>>> = []
+            let touched = false
+            for r in 0..t.rows.len() {
+                let row_out: Vec<Vec<Run>> = []
+                for c in 0..nc {
+                    let cell_runs = if c < t.rows[r].cells.len() { t.rows[r].cells[c].runs.clone() } else { [] }
+                    let cell_len = t.cell_text(r, c).len()
+                    let cell_first = Pos { block: ix, row: r, col: c, byte: 0 }
+                    let cell_last = Pos { block: ix, row: r, col: c, byte: cell_len }
+                    let part: Vec<Run> = []
+                    if cell_first.lt(e) && s.lt(cell_last) {
+                        let start = if s.block == ix && s.row == r && s.col == c { s.byte } else { 0u64 }
+                        let end = if e.block == ix && e.row == r && e.col == c { e.byte } else { cell_len }
+                        if end > start {
+                            let blk = runs_block(cell_runs)
+                            part = blk.slice_runs(start, end)
+                            touched = true
+                        }
+                    }
+                    row_out.push(part)
+                }
+                built.push(row_out)
+            }
+            if touched {
+                out.push(Block.table_from_runs_rows(built))
+            }
+            continue
+        }
         let len = d.block_len(ix)
         let start = if ix == s.block { s.byte } else { 0 }
         let end = if ix == e.block { e.byte } else { len }
         if end > start {
-            let src = d.blocks[ix]
             let runs = src.slice_runs(start, end)
             if !runs.is_empty() {
                 out.push(Block {
@@ -701,28 +1228,151 @@ pub fn Doc.delete_range(mut d: Doc, from: Pos, to: Pos) {
     let lo = Pos.min(a, b)
     let hi = Pos.max(a, b)
     if lo.block == hi.block {
+        if d.is_table_block(lo.block) {
+            let t = d.blocks[lo.block].table_model()
+            let nc0 = t.col_count()
+            let nc = if nc0 < 1u64 { 1u64 } else { nc0 }
+            let start_idx = lo.row * nc + lo.col
+            let end_idx = hi.row * nc + hi.col
+            for r in 0..t.rows.len() {
+                for c in 0..t.rows[r].cells.len() {
+                    let idx = r * nc + c
+                    if idx < start_idx || idx > end_idx { continue }
+                    let len = t.cell_text(r, c).len()
+                    let start = if idx == start_idx { lo.byte } else { 0u64 }
+                    let end = if idx == end_idx { hi.byte } else { len }
+                    if end > start {
+                        let blk = runs_block(t.rows[r].cells[c].runs.clone())
+                        blk.replace_range(start, end, "", Marks.none())
+                        t.rows[r].cells[c].runs = blk.runs.clone()
+                    }
+                }
+            }
+            d.blocks[lo.block].set_table_model(t)
+            return
+        }
         d.blocks[lo.block].replace_range(lo.byte, hi.byte, "", Marks.none())
         return
     }
-    let left_block = d.blocks[lo.block].clone()
-    let right_block = d.blocks[hi.block].clone()
-    let (left, _) = left_block.split_runs(lo.byte)
-    let (_, right) = right_block.split_runs(hi.byte)
-    let kind = d.blocks[lo.block].kind
-    let indent = d.blocks[lo.block].indent
-    let checked = d.blocks[lo.block].checked
-    let runs = left
-    for r in move right {
-        runs.push(move r)
+    let lo_is_table = d.is_table_block(lo.block)
+    let hi_is_table = d.is_table_block(hi.block)
+    if !lo_is_table && !hi_is_table {
+        let left_block = d.blocks[lo.block].clone()
+        let right_block = d.blocks[hi.block].clone()
+        let (left, _) = left_block.split_runs(lo.byte)
+        let (_, right) = right_block.split_runs(hi.byte)
+        let kind = d.blocks[lo.block].kind
+        let indent = d.blocks[lo.block].indent
+        let checked = d.blocks[lo.block].checked
+        let runs = left
+        for r in move right {
+            runs.push(move r)
+        }
+        d.blocks[lo.block] = Block { kind, runs, indent, checked, url: d.blocks[lo.block].url.clone() }
+        d.blocks.truncate(lo.block + 1)
+        return
     }
-    d.blocks[lo.block] = Block { kind, runs, indent, checked, url: d.blocks[lo.block].url.clone() }
-    d.blocks.truncate(lo.block + 1)
+    // At least one edge is a table: clear the selected tail/head in place
+    // instead of flattening table blocks into paragraphs.
+    if lo_is_table {
+        let t = d.blocks[lo.block].table_model()
+        let nc0 = t.col_count()
+        let nc = if nc0 < 1u64 { 1u64 } else { nc0 }
+        let start_idx = lo.row * nc + lo.col
+        for r in 0..t.rows.len() {
+            for c in 0..t.rows[r].cells.len() {
+                let idx = r * nc + c
+                if idx < start_idx { continue }
+                let len = t.cell_text(r, c).len()
+                let start = if idx == start_idx { lo.byte } else { 0u64 }
+                if len > start {
+                    let blk = runs_block(t.rows[r].cells[c].runs.clone())
+                    blk.replace_range(start, len, "", Marks.none())
+                    t.rows[r].cells[c].runs = blk.runs.clone()
+                }
+            }
+        }
+        d.blocks[lo.block].set_table_model(t)
+    } else {
+        let blk = d.blocks[lo.block].clone()
+        let (left, _) = blk.split_runs(lo.byte)
+        d.blocks[lo.block] = Block {
+            kind: blk.kind
+            runs: left
+            indent: blk.indent
+            checked: blk.checked
+            url: blk.url.clone()
+        }
+    }
+    if hi_is_table {
+        let t = d.blocks[hi.block].table_model()
+        let nc0 = t.col_count()
+        let nc = if nc0 < 1u64 { 1u64 } else { nc0 }
+        let end_idx = hi.row * nc + hi.col
+        for r in 0..t.rows.len() {
+            for c in 0..t.rows[r].cells.len() {
+                let idx = r * nc + c
+                if idx > end_idx { continue }
+                let len = t.cell_text(r, c).len()
+                let end = if idx == end_idx { hi.byte } else { len }
+                if end > 0u64 {
+                    let blk = runs_block(t.rows[r].cells[c].runs.clone())
+                    blk.replace_range(0u64, end, "", Marks.none())
+                    t.rows[r].cells[c].runs = blk.runs.clone()
+                }
+            }
+        }
+        d.blocks[hi.block].set_table_model(t)
+    } else {
+        let blk = d.blocks[hi.block].clone()
+        let (_, right) = blk.split_runs(hi.byte)
+        d.blocks[hi.block] = Block {
+            kind: blk.kind
+            runs: right
+            indent: blk.indent
+            checked: blk.checked
+            url: blk.url.clone()
+        }
+    }
+    if hi.block > lo.block + 1u64 {
+        let next: Vec<Block> = Vec.with_capacity(d.blocks.len() - (hi.block - lo.block - 1u64))
+        for i in 0..=lo.block {
+            next.push(d.blocks[i].clone())
+        }
+        for i in hi.block..d.blocks.len() {
+            next.push(d.blocks[i].clone())
+        }
+        d.blocks = next
+    }
+}
+
+/// Insert a block at index `at` (clamped to 0..=block_count).
+pub fn Doc.insert_block_at(mut d: Doc, at: u64, block: Block) {
+    let next: Vec<Block> = Vec.with_capacity(d.blocks.len() + 1u64)
+    let pos = if at > d.blocks.len() { d.blocks.len() } else { at }
+    for i in 0..pos {
+        next.push(d.blocks[i].clone())
+    }
+    next.push(block.clone())
+    for i in pos..d.blocks.len() {
+        next.push(d.blocks[i].clone())
+    }
+    d.blocks = next
 }
 
 /// Split the block at `at` and return the start of the new following block.
 /// Headings and quotes continue as paragraphs; lists and code keep their kind.
+/// Inside a table cell a newline is inserted in the cell and the caret advances.
 pub fn Doc.split_block(mut d: Doc, at: Pos) -> Pos {
     let p = d.clamp_pos(at)
+    if d.is_table_block(p.block) {
+        let t = d.blocks[p.block].table_model()
+        let blk = runs_block(t.rows[p.row].cells[p.col].runs.clone())
+        blk.replace_range(p.byte, p.byte, "\n", Marks.none())
+        t.rows[p.row].cells[p.col].runs = blk.runs.clone()
+        d.blocks[p.block].set_table_model(t)
+        return Pos { block: p.block, row: p.row, col: p.col, byte: p.byte + 1u64 }
+    }
     let blk = d.blocks[p.block].clone()
     let (left, right) = blk.split_runs(p.byte)
     let kind = blk.kind
@@ -752,37 +1402,43 @@ pub fn Doc.split_block(mut d: Doc, at: Pos) -> Pos {
     Pos { block: p.block + 1, byte: 0 }
 }
 
-/// Apply a mark to every block intersecting the selection.
+/// Apply a mark to every block/cell intersecting the selection.
 pub fn Doc.set_mark_range(mut d: Doc, sel: Selection, mark: Mark, on: bool) {
-    let s = d.clamp_selection(sel).start()
-    let e = d.clamp_selection(sel).end()
+    let c = d.clamp_selection(sel)
+    let s = c.start()
+    let e = c.end()
     if s == e { return }
-    for ix in s.block..=e.block {
-        let len = d.block_len(ix)
-        let start = if ix == s.block { s.byte } else { 0 }
-        let end = if ix == e.block { e.byte } else { len }
-        if end > start {
-            d.blocks[ix].set_mark_range(start, end, mark, on)
+    let segs = selection_segments(d, s, e)
+    for seg in segs {
+        if d.is_table_block(seg.block) {
+            let blk = runs_block(d.cell_runs_at(seg.block, seg.row, seg.col))
+            blk.set_mark_range(seg.start, seg.end, mark, on)
+            let runs = blk.runs.clone()
+            d.set_cell_runs_at(seg.block, seg.row, seg.col, runs)
+        } else {
+            d.blocks[seg.block].set_mark_range(seg.start, seg.end, mark, on)
         }
     }
 }
 
 /// Whether every covered piece of the selection has `mark`.
 pub fn Doc.range_has_mark(d: Doc, sel: Selection, mark: Mark) -> bool {
-    let s = d.clamp_selection(sel).start()
-    let e = d.clamp_selection(sel).end()
+    let c = d.clamp_selection(sel)
+    let s = c.start()
+    let e = c.end()
     if s == e {
         return d.marks_at(s).has(mark)
     }
+    let segs = selection_segments(d, s, e)
     let covered = false
     let all = true
-    for ix in s.block..=e.block {
-        let len = d.block_len(ix)
-        let start = if ix == s.block { s.byte } else { 0 }
-        let end = if ix == e.block { e.byte } else { len }
-        if end > start {
-            covered = true
-            if !d.blocks[ix].range_has_mark(start, end, mark) { all = false }
+    for seg in segs {
+        covered = true
+        if d.is_table_block(seg.block) {
+            let blk = runs_block(d.cell_runs_at(seg.block, seg.row, seg.col))
+            if !blk.range_has_mark(seg.start, seg.end, mark) { all = false }
+        } else if !d.blocks[seg.block].range_has_mark(seg.start, seg.end, mark) {
+            all = false
         }
     }
     covered && all
@@ -796,12 +1452,13 @@ pub fn Doc.common_marks(d: Doc, sel: Selection) -> Marks {
     let e = c.end()
     if s == e { return d.marks_at(s) }
     let acc = Marks.all()
-    for ix in s.block..=e.block {
-        let len = d.block_len(ix)
-        let start = if ix == s.block { s.byte } else { 0 }
-        let end = if ix == e.block { e.byte } else { len }
-        if end > start {
-            acc = acc.and(d.blocks[ix].common_marks_range(start, end))
+    let segs = selection_segments(d, s, e)
+    for seg in segs {
+        if d.is_table_block(seg.block) {
+            let blk = runs_block(d.cell_runs_at(seg.block, seg.row, seg.col))
+            acc = acc.and(blk.common_marks_range(seg.start, seg.end))
+        } else {
+            acc = acc.and(d.blocks[seg.block].common_marks_range(seg.start, seg.end))
         }
     }
     acc
@@ -815,11 +1472,37 @@ pub fn Doc.set_block_kind(mut d: Doc, sel: Selection, kind: BlockKind) {
     let e = c.end()
     let last = if e.byte == 0 && e.block > s.block { e.block - 1 } else { e.block }
     for ix in s.block..=last {
-        let keep_indent = kind.is_list()
-        let keep_checked = kind is .Bullet
-        d.blocks[ix].kind = kind
-        if !keep_indent { d.blocks[ix].indent = 0u8 }
-        if !keep_checked { d.blocks[ix].checked = .None }
+        if ix >= d.blocks.len() { break }
+        let was_table = d.blocks[ix].kind is .Table
+        if kind is .Table {
+            if !was_table || d.blocks[ix].table is .None {
+                let runs = d.blocks[ix].runs.clone()
+                let cells: Vec<TableCell> = []
+                cells.push(TableCell { runs })
+                let rows: Vec<TableRow> = []
+                rows.push(TableRow { cells })
+                d.blocks[ix].table = .Some(Table { rows })
+            }
+            d.blocks[ix].kind = .Table
+            d.blocks[ix].runs = []
+            d.blocks[ix].indent = 0u8
+            d.blocks[ix].checked = .None
+        } else {
+            if was_table {
+                let flat = d.blocks[ix].text()
+                let runs: Vec<Run> = []
+                if !flat.is_empty() {
+                    runs.push(Run { text: flat.clone(), marks: Marks.none(), link: "" })
+                }
+                d.blocks[ix].runs = runs
+                d.blocks[ix].table = .None
+            }
+            let keep_indent = kind.is_list()
+            let keep_checked = kind is .Bullet
+            d.blocks[ix].kind = kind
+            if !keep_indent { d.blocks[ix].indent = 0u8 }
+            if !keep_checked { d.blocks[ix].checked = .None }
+        }
     }
 }
 
@@ -829,6 +1512,28 @@ priv fn is_word_byte_model(b: u8) -> bool {
 
 priv fn spell_word_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn scan_misspelled(text: str, dict: Vec<str>, bi: u64, row: u64, col: u64, mut out: Vec<Selection>) {
+    let i: u64 = 0
+    let len = text.len()
+    while i < len {
+        while i < len && !spell_word_byte(text.byte(i)) { i += 1u64 }
+        let s = i
+        while i < len && spell_word_byte(text.byte(i)) { i += 1u64 }
+        if i > s {
+            let word = text[s..i]
+            let known = for w in dict {
+                if w == word { break true }
+            } else { false }
+            if !known {
+                out.push(Selection {
+                    anchor: Pos { block: bi, row, col, byte: s }
+                    caret: Pos { block: bi, row, col, byte: i }
+                })
+            }
+        }
+    }
 }
 
 /// Findings of a simple whitespace-delimited spellcheck: ASCII/alphanumeric words
@@ -846,25 +1551,18 @@ pub fn Doc.misspelled_words(d: Doc, dictionary: str) -> Vec<Selection> {
     }
     let out: Vec<Selection> = []
     for bi in 0..d.blocks.len() {
-        let text = d.blocks[bi].text()
-        let i: u64 = 0
-        let len = text.len()
-        while i < len {
-            while i < len && !spell_word_byte(text.byte(i)) { i += 1u64 }
-            let s = i
-            while i < len && spell_word_byte(text.byte(i)) { i += 1u64 }
-            if i > s {
-                let word = text[s..i]
-                let known = for w in dict {
-                    if w == word { break true }
-                } else { false }
-                if !known {
-                    out.push(Selection {
-                        anchor: Pos { block: bi, byte: s }
-                        caret: Pos { block: bi, byte: i }
-                    })
+        let b = d.blocks[bi]
+        if b.kind is .Table {
+            let t = b.table_model()
+            for r in 0..t.rows.len() {
+                for c in 0..t.rows[r].cells.len() {
+                    let text = t.cell_text(r, c)
+                    scan_misspelled(text, dict, bi, r, c, mut out)
                 }
             }
+        } else {
+            let text = b.text()
+            scan_misspelled(text, dict, bi, 0u64, 0u64, mut out)
         }
     }
     out
@@ -876,7 +1574,7 @@ pub fn Doc.word_span_at(d: Doc, pos: Pos) -> Selection {
         return Selection { anchor: Pos { block: 0, byte: 0 }, caret: Pos { block: 0, byte: 0 } }
     }
     let p = d.clamp_pos(pos)
-    let text = d.blocks[p.block].text()
+    let text = d.text_at(p)
     let len = text.len()
     let a = p.byte
     if a > 0u64 && (a >= len || !is_word_byte_model(text.byte(a))) {
@@ -897,16 +1595,50 @@ pub fn Doc.word_span_at(d: Doc, pos: Pos) -> Selection {
         if (is_word_byte_model(text.byte(end))) != cls { break }
         end += 1u64
     }
-    Selection { anchor: Pos { block: p.block, byte: start }, caret: Pos { block: p.block, byte: end } }
+    Selection {
+        anchor: Pos { block: p.block, row: p.row, col: p.col, byte: start }
+        caret: Pos { block: p.block, row: p.row, col: p.col, byte: end }
+    }
 }
 
-/// Find `query` at or after `from` inside one block (matches do not span blocks).
+/// Find `query` at or after `from` inside one block or cell (matches never span cells).
 pub fn Doc.find_from(d: Doc, from: Pos, query: str) -> Option<Selection> {
     if query.is_empty() || d.blocks.is_empty() { return .None }
     let start = d.clamp_pos(from)
     let ix = start.block
     while ix < d.blocks.len() {
-        let text = d.blocks[ix].text()
+        let b = d.blocks[ix]
+        if b.kind is .Table {
+            let t = b.table_model()
+            for r in 0..t.rows.len() {
+                for c in 0..t.rows[r].cells.len() {
+                    if ix == start.block {
+                        if r < start.row || (r == start.row && c < start.col) { continue }
+                    }
+                    let text = t.cell_text(r, c)
+                    let from_byte = if ix == start.block && r == start.row && c == start.col { start.byte } else { 0u64 }
+                    if from_byte <= text.len() {
+                        let found: Option<u64> = try {
+                            Option.Some(text.find_from(query, from_byte)?)
+                        } catch {
+                            std.NotFound {} => .None
+                        }
+                        match found {
+                            .Some(at) => {
+                                return .Some(Selection {
+                                    anchor: Pos { block: ix, row: r, col: c, byte: at }
+                                    caret: Pos { block: ix, row: r, col: c, byte: at + query.len() }
+                                })
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            ix += 1u64
+            continue
+        }
+        let text = b.text()
         let from_byte = if ix == start.block { start.byte } else { 0u64 }
         if from_byte <= text.len() {
             let found: Option<u64> = try {
@@ -929,28 +1661,63 @@ pub fn Doc.find_from(d: Doc, from: Pos, query: str) -> Option<Selection> {
     .None
 }
 
-/// Step to the previous UTF-8 boundary, crossing into the previous block at offset zero.
+/// Step to the previous UTF-8 boundary, crossing cells and blocks.
 pub fn Doc.prev_boundary(d: Doc, p: Pos) -> Pos {
     let q = d.clamp_pos(p)
     if q.byte == 0 {
+        if d.is_table_block(q.block) {
+            let t = d.blocks[q.block].table_model()
+            if q.col > 0u64 {
+                let c = q.col - 1u64
+                let len = t.cell_text(q.row, c).len()
+                return Pos { block: q.block, row: q.row, col: c, byte: len }
+            }
+            if q.row > 0u64 {
+                let r = q.row - 1u64
+                loop {
+                    let cells = t.rows[r].cells
+                    if cells.len() > 0u64 {
+                        let c = cells.len() - 1u64
+                        let len = cells[c].text().len()
+                        return Pos { block: q.block, row: r, col: c, byte: len }
+                    }
+                    if r == 0u64 { break }
+                    r -= 1u64
+                }
+            }
+        }
         if q.block == 0 { return q }
         let prev = q.block - 1
-        return Pos { block: prev, byte: d.block_len(prev) }
+        return d.block_end_pos(prev)
     }
-    let text = d.blocks[q.block].text()
-    Pos { block: q.block, byte: text.floor_char_boundary(q.byte - 1) }
+    let text = d.text_at(q)
+    Pos.with_byte(q, text.floor_char_boundary(q.byte - 1))
 }
 
-/// Step to the next UTF-8 boundary, crossing into the next block at the end.
+/// Step to the next UTF-8 boundary, crossing cells and blocks.
 pub fn Doc.next_boundary(d: Doc, p: Pos) -> Pos {
     let q = d.clamp_pos(p)
-    let text = d.blocks[q.block].text()
+    let text = d.text_at(q)
     let len = text.len()
     if q.byte >= len {
+        if d.is_table_block(q.block) {
+            let t = d.blocks[q.block].table_model()
+            let cells = t.rows[q.row].cells
+            if q.col + 1u64 < cells.len() {
+                return Pos { block: q.block, row: q.row, col: q.col + 1u64, byte: 0 }
+            }
+            let r = q.row + 1u64
+            while r < t.rows.len() {
+                if t.rows[r].cells.len() > 0u64 {
+                    return Pos { block: q.block, row: r, col: 0, byte: 0 }
+                }
+                r += 1u64
+            }
+        }
         if q.block + 1 >= d.blocks.len() { return q }
-        return Pos { block: q.block + 1, byte: 0 }
+        return d.block_start_pos(q.block + 1u64)
     }
-    let b = q.byte + 1
-    while b < len && !text.is_char_boundary(b) { b += 1 }
-    Pos { block: q.block, byte: b }
+    let b = q.byte + 1u64
+    while b < len && !text.is_char_boundary(b) { b += 1u64 }
+    Pos.with_byte(q, b)
 }

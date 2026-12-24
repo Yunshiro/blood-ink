@@ -46,6 +46,27 @@ priv fn heading_level(k: ink.BlockKind) -> u8 {
     }
 }
 
+priv fn json_run(r: ink.Run) -> str {
+    let out: str = "{\"text\":\""
+    out.push(json_escape(r.text))
+    out.push("\",\"bold\":")
+    out.push(if r.marks.bold { "true" } else { "false" })
+    out.push(",\"italic\":")
+    out.push(if r.marks.italic { "true" } else { "false" })
+    out.push(",\"underline\":")
+    out.push(if r.marks.underline { "true" } else { "false" })
+    out.push(",\"strike\":")
+    out.push(if r.marks.strike { "true" } else { "false" })
+    out.push(",\"code\":")
+    out.push(if r.marks.code { "true" } else { "false" })
+    out.push(",\"math\":")
+    out.push(if r.marks.math { "true" } else { "false" })
+    out.push(",\"link\":\"")
+    out.push(json_escape(r.link))
+    out.push("\"}")
+    out
+}
+
 /// Structural JSON export of a document.
 pub fn json(doc: ink.Doc) -> str {
     let out: str = "{\"blocks\":["
@@ -69,26 +90,31 @@ pub fn json(doc: ink.Doc) -> str {
         out.push("\",\"runs\":[")
         for ri in 0..b.runs.len() {
             if ri > 0u64 { out.push(",") }
-            let r = b.runs[ri]
-            out.push("{\"text\":\"")
-            out.push(json_escape(r.text))
-            out.push("\",\"bold\":")
-            out.push(if r.marks.bold { "true" } else { "false" })
-            out.push(",\"italic\":")
-            out.push(if r.marks.italic { "true" } else { "false" })
-            out.push(",\"underline\":")
-            out.push(if r.marks.underline { "true" } else { "false" })
-            out.push(",\"strike\":")
-            out.push(if r.marks.strike { "true" } else { "false" })
-            out.push(",\"code\":")
-            out.push(if r.marks.code { "true" } else { "false" })
-            out.push(",\"math\":")
-            out.push(if r.marks.math { "true" } else { "false" })
-            out.push(",\"link\":\"")
-            out.push(json_escape(r.link))
-            out.push("\"}")
+            out.push(json_run(b.runs[ri]))
         }
-        out.push("]}")
+        out.push("]")
+        if b.kind is .Table {
+            let tbl = b.table_model()
+            out.push(",\"table\":[")
+            for r in 0..tbl.rows.len() {
+                if r > 0u64 { out.push(",") }
+                out.push("{\"cells\":[")
+                let cells = tbl.rows[r].cells
+                for c in 0..cells.len() {
+                    if c > 0u64 { out.push(",") }
+                    out.push("{\"runs\":[")
+                    let cruns = cells[c].runs
+                    for k in 0..cruns.len() {
+                        if k > 0u64 { out.push(",") }
+                        out.push(json_run(cruns[k]))
+                    }
+                    out.push("]}")
+                }
+                out.push("]}")
+            }
+            out.push("]")
+        }
+        out.push("}")
     }
     out.push("]}")
     out

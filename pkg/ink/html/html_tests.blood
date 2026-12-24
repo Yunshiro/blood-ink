@@ -91,6 +91,19 @@ test "links, math, rules and images parse and serialize" {
     assert ink.html.serialize(ink.html.parse(out)) == out
 }
 
+test "table cells keep inline marks through html" {
+    let html = "<table>\n<tr><td><strong>A</strong></td><td><a href=\"u\">B</a></td></tr>\n<tr><td>C</td><td>D</td></tr>\n</table>"
+    let d = ink.html.parse(html)
+    let t = d.blocks[0u64].table_model()
+    assert t.row_count() == 2u64 && t.col_count() == 2u64
+    assert t.cell_text(0u64, 0u64) == "A"
+    assert t.rows[0u64].cells[0u64].runs[0u64].marks.bold
+    assert t.cell_text(0u64, 1u64) == "B"
+    assert t.rows[0u64].cells[1u64].runs[0u64].link == "u"
+    assert t.cell_text(1u64, 1u64) == "D"
+    assert ink.html.serialize(d) == html
+}
+
 test "tables parse and serialize in html" {
     let html = "<table>\n<tr><td>A</td><td>B</td></tr>\n<tr><td>1</td><td>2</td></tr>\n</table>"
     let d = ink.html.parse(html)

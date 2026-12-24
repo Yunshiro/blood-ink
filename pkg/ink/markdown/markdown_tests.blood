@@ -202,6 +202,26 @@ test "links, math, images and rules parse and serialize" {
     assert ink.markdown.serialize(ink.markdown.parse(out)) == out
 }
 
+test "table cells keep inline marks through markdown" {
+    let md = "| Name | Note |\n| --- | --- |\n| **Apple** | [link](https://x.test) |"
+    let d = ink.markdown.parse(md)
+    assert d.blocks[0u64].kind == .Table
+    assert d.blocks[0u64].table is .Some(_)
+    let t = d.blocks[0u64].table_model()
+    assert t.row_count() == 2u64 && t.col_count() == 2u64
+    assert t.cell_text(1u64, 0u64) == "Apple"
+    assert t.rows[1u64].cells[0u64].runs[0u64].marks.bold
+    assert t.cell_text(1u64, 1u64) == "link"
+    assert t.rows[1u64].cells[1u64].runs[0u64].link == "https://x.test"
+    let out = ink.markdown.serialize(d)
+    let back = ink.markdown.parse(out)
+    let t2 = back.blocks[0u64].table_model()
+    assert t2.cell_text(1u64, 0u64) == "Apple"
+    assert t2.rows[1u64].cells[0u64].runs[0u64].marks.bold
+    assert t2.rows[1u64].cells[1u64].runs[0u64].link == "https://x.test"
+    assert out == md
+}
+
 test "tables roundtrip in markdown" {
     let md = "| Name | Qty |\n| --- | --- |\n| Apple | 2 |\n| Pear | 5 |"
     let d = ink.markdown.parse(md)

@@ -158,6 +158,57 @@ test "nested list indentation grows per level" {
     assert lay.runs[1u64].x == opts.list_indent * 3i64
 }
 
+test "table layout aligns columns and wraps cells independently" {
+    let rows: Vec<Vec<str>> = []
+    rows.push(["A", "longword longword"])
+    rows.push(["C", "D"])
+    let blocks: Vec<ink.Block> = []
+    blocks.push(ink.Block.table_from_rows(rows))
+    let doc = ink.Doc { blocks }
+    let lay = ink.layout_doc(doc, 4000i64, ink.LayoutOptions.default())
+    assert lay.cells.len() == 4u64
+    assert lay.cells[0u64].x == lay.cells[2u64].x
+    assert lay.cells[1u64].x == lay.cells[3u64].x
+    assert lay.cells[1u64].x > lay.cells[0u64].x
+    assert lay.cells[0u64].w == lay.cells[2u64].w
+    assert lay.cells[1u64].w == lay.cells[3u64].w
+    assert lay.cells[0u64].h == lay.cells[1u64].h
+    assert lay.cells[1u64].h > lay.cells[3u64].h
+    assert lay.blocks[0u64].height == lay.cells[0u64].h + lay.cells[2u64].h
+    let wrapped = 0u64
+    for i in 0..lay.lines.len() {
+        let ln = lay.lines[i]
+        if ln.row == 0u32 && ln.col == 1u32 { wrapped += 1u64 }
+        if ln.row == 0u32 && ln.col == 1u32 { assert ln.h > 0i64 }
+    }
+    assert wrapped >= 2u64
+    let pleft = ink.hit_test_doc(lay, doc, lay.cells[0u64].x + 10i64, lay.cells[0u64].y + 10i64)
+    assert pleft.block == 0u64 && pleft.row == 0u64 && pleft.col == 0u64
+    let pright = ink.hit_test_doc(lay, doc, lay.cells[3u64].x + 10i64, lay.cells[3u64].y + 10i64)
+    assert pright.block == 0u64 && pright.row == 1u64 && pright.col == 1u64
+    let cb = ink.caret_box(lay, doc, ink.Pos { block: 0, row: 1, col: 1, byte: 1 })
+    assert cb.x >= lay.cells[3u64].x && cb.x <= lay.cells[3u64].x + lay.cells[3u64].w
+    assert cb.y >= lay.cells[3u64].y && cb.y < lay.cells[3u64].y + lay.cells[3u64].h
+}
+
+test "table columns keep same x metadata in cache" {
+    let rows: Vec<Vec<str>> = []
+    rows.push(["one", "two"])
+    rows.push(["three", "four"])
+    let blocks: Vec<ink.Block> = []
+    blocks.push(ink.Block.table_from_rows(rows))
+    let doc = ink.Doc { blocks }
+    let opts = ink.LayoutOptions.default()
+    let c = ink.LayoutCache.new()
+    c.refresh(doc, 6000i64, opts, ink.ScalarMeasurer {})
+    assert c.layout.cells.len() == 4u64
+    assert c.layout.runs.len() > 0u64
+    for i in 0..c.layout.runs.len() {
+        let rb = c.layout.runs[i]
+        assert rb.w > 0i64
+    }
+}
+
 test "caret at wrapped line start uses the right line" {
     let doc = ink.Doc.from_text("aaa bbb ccc ddd eee")
     let lay = ink.layout_with(doc, 3i64 * 640i64, ink.LayoutOptions.default(), fixed())

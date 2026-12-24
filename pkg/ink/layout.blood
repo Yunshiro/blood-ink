@@ -29,6 +29,9 @@ pub struct RunBox {
     pub byte_len: u32
     pub marks: Marks
     pub line: u32
+    /// Cell row/column for table runs; 0 for non-table blocks.
+    pub row: u32 = 0u32
+    pub col: u32 = 0u32
 }
 
 /// One laid-out visual line.
@@ -44,6 +47,21 @@ pub struct LineBox {
     pub byte_end: u32
     pub run_start: u32
     pub run_len: u32
+    /// Cell row/column for table lines; 0 for non-table blocks.
+    pub row: u32 = 0u32
+    pub col: u32 = 0u32
+}
+
+/// One table cell box (grid geometry) for hit testing and painting.
+@derive(Copy, Eq, Hash, Show)
+pub struct CellBox {
+    pub block: u32
+    pub row: u32
+    pub col: u32
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
 }
 
 /// Vertical extent and line range of one block.
@@ -60,6 +78,7 @@ pub struct Layout {
     pub blocks: Vec<BlockBox>
     pub lines: Vec<LineBox>
     pub runs: Vec<RunBox>
+    pub cells: Vec<CellBox>
     pub width: i64
     pub height: i64
     pub options: LayoutOptions
@@ -158,6 +177,8 @@ priv struct LocalLine {
     byte_end: u32
     run_start: u32
     run_len: u32
+    row: u32 = 0u32
+    col: u32 = 0u32
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -170,6 +191,18 @@ priv struct LocalRun {
     byte_len: u32
     marks: Marks
     line: u32
+    row: u32 = 0u32
+    col: u32 = 0u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct LocalCell {
+    row: u32
+    col: u32
+    x: i64
+    y: i64
+    w: i64
+    h: i64
 }
 
 priv struct CachedBlock {
@@ -178,6 +211,14 @@ priv struct CachedBlock {
     height: i64
     lines: Vec<LocalLine>
     runs: Vec<LocalRun>
+    cells: Vec<LocalCell>
+}
+
+priv struct RunsLayout {
+    lines: Vec<LocalLine>
+    runs: Vec<LocalRun>
+    width: i64
+    height: i64
 }
 
 @overflow(wrap)
@@ -186,9 +227,28 @@ priv fn hash_mix(h: u64, v: u64) -> u64 {
 }
 
 @overflow(wrap)
-priv fn block_hash(kind: BlockKind, indent: u8, checked: Option<bool>, runs: Vec<Run>) -> u64 {
+priv fn hash_run(h0: u64, r: Run) -> u64 {
+    let h = h0
+    let mb: u64 = (if r.marks.bold { 1u64 } else { 0u64 })
+        | (if r.marks.italic { 2u64 } else { 0u64 })
+        | (if r.marks.underline { 4u64 } else { 0u64 })
+        | (if r.marks.strike { 8u64 } else { 0u64 })
+        | (if r.marks.code { 16u64 } else { 0u64 })
+        | (if r.marks.math { 32u64 } else { 0u64 })
+    h = hash_mix(h, mb)
+    for i in 0..r.text.len() {
+        h = hash_mix(h, r.text.byte(i).to_u64())
+    }
+    for i in 0..r.link.len() {
+        h = hash_mix(h, r.link.byte(i).to_u64())
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn block_hash(b: Block) -> u64 {
     let h: u64 = 14695981039346656037u64
-    let tag: u64 = match kind {
+    let tag: u64 = match b.kind {
         .Paragraph => 1u64
         .Heading { level } => 2u64 + level.to_u64() * 16u64
         .Quote => 3u64
@@ -201,24 +261,30 @@ priv fn block_hash(kind: BlockKind, indent: u8, checked: Option<bool>, runs: Vec
         .Table => 10u64
     }
     h = hash_mix(h, tag)
-    h = hash_mix(h, indent.to_u64())
-    let task: u64 = match checked {
+    h = hash_mix(h, b.indent.to_u64())
+    let task: u64 = match b.checked {
         .None => 0u64
         .Some(false) => 1u64
         .Some(true) => 2u64
     }
     h = hash_mix(h, task)
-    for r in runs {
-        let mb: u64 = (if r.marks.bold { 1u64 } else { 0u64 })
-            | (if r.marks.italic { 2u64 } else { 0u64 })
-            | (if r.marks.underline { 4u64 } else { 0u64 })
-            | (if r.marks.strike { 8u64 } else { 0u64 })
-            | (if r.marks.code { 16u64 } else { 0u64 })
-            | (if r.marks.math { 32u64 } else { 0u64 })
-        h = hash_mix(h, mb)
-        for i in 0..r.text.len() {
-            h = hash_mix(h, r.text.byte(i).to_u64())
+    for r in b.runs {
+        h = hash_run(h, r)
+    }
+    match b.table {
+        .Some(t) => {
+            h = hash_mix(h, 7101u64)
+            for row in t.rows {
+                h = hash_mix(h, 7102u64)
+                for cell in row.cells {
+                    h = hash_mix(h, 7103u64)
+                    for r in cell.runs {
+                        h = hash_run(h, r)
+                    }
+                }
+            }
         }
+        .None => {}
     }
     h
 }
@@ -247,28 +313,27 @@ priv fn indent_for(kind: BlockKind, level: u8, options: LayoutOptions) -> i64 {
     }
 }
 
-priv fn layout_block<M: ui.tokens.RichMeasurer>(
-    b: Block,
-    options: LayoutOptions,
+priv fn layout_runs<M: ui.tokens.RichMeasurer>(
+    runs: Vec<Run>,
+    kind: BlockKind,
     max_width: i64,
+    options: LayoutOptions,
     m: M,
-) -> CachedBlock {
-    let hash = block_hash(b.kind, b.indent, b.checked, b.runs)
-    let indent = indent_for(b.kind, b.indent, options)
-    let block_mw: i64 = if max_width > indent + 1i64 { max_width - indent } else { 1i64 }
+) -> RunsLayout {
+    let src = Block { kind, runs: runs.clone() }
     let lines: Vec<LocalLine> = []
-    let runs: Vec<LocalRun> = []
+    let out_runs: Vec<LocalRun> = []
     let block_w: i64 = 0i64
     let block_h: i64 = 0i64
-    let block_style = style_for(options, b.kind, Marks.none())
+    let block_style = style_for(options, kind, Marks.none())
     let rd = ui.tokens.RichDoc.new()
     let style0: u16 = match rd.push_style(block_style) {
         .Ok(ix) => ix
         .Err(_) => 0u16
     }
-    for r in b.runs {
+    for r in src.runs {
         if r.text.is_empty() { continue }
-        let st = style_for(options, b.kind, r.marks)
+        let st = style_for(options, kind, r.marks)
         let s_ix: u16 = match rd.push_style(st) {
             .Ok(ix) => ix
             .Err(_) => style0
@@ -276,13 +341,13 @@ priv fn layout_block<M: ui.tokens.RichMeasurer>(
         let _ = rd.push_text(r.text, s_ix)
     }
     let out = ui.tokens.RichLayout.new()
-    let res = ui.tokens.layout_rich(rd, block_mw, m, mut out)
+    let res = ui.tokens.layout_rich(rd, max_width, m, mut out)
     let ok = res.is_ok() && out.lines.len() > 0u64
     if ok {
         for li in 0..out.lines.len() {
             let ln = out.lines[li]
             let local_line: u32 = lines.len().to_u32()
-            let first_run: u32 = runs.len().to_u32()
+            let first_run: u32 = out_runs.len().to_u32()
             let bstart: u32 = 0u32
             let bend: u32 = 0u32
             let have_bounds = false
@@ -291,11 +356,11 @@ priv fn layout_block<M: ui.tokens.RichMeasurer>(
             for ri in rs..re {
                 let pr = out.runs[ri]
                 if pr.is_atom || pr.is_ellipsis { continue }
-                let marks = marks_covering(b, pr.byte_start.to_u64())
+                let marks = marks_covering(src, pr.byte_start.to_u64())
                 let y_rel: i64 = if ln.y < 0i64 { 0i64 } else { ln.y }
                 let py_rel: i64 = if pr.y < 0i64 { 0i64 } else { pr.y }
-                runs.push(LocalRun {
-                    x: indent + pr.x
+                out_runs.push(LocalRun {
+                    x: pr.x
                     y: y_rel + py_rel
                     w: pr.width
                     h: ln.height
@@ -317,7 +382,7 @@ priv fn layout_block<M: ui.tokens.RichMeasurer>(
             }
             let y_rel: i64 = if ln.y < 0i64 { 0i64 } else { ln.y }
             lines.push(LocalLine {
-                x: indent
+                x: 0i64
                 y: y_rel
                 w: ln.width
                 h: ln.height
@@ -325,19 +390,19 @@ priv fn layout_block<M: ui.tokens.RichMeasurer>(
                 byte_start: bstart
                 byte_end: bend
                 run_start: first_run
-                run_len: runs.len().to_u32() - first_run
+                run_len: out_runs.len().to_u32() - first_run
             })
             let bottom = y_rel + ln.height
             if bottom > block_h { block_h = bottom }
-            if indent + ln.width > block_w { block_w = indent + ln.width }
+            if ln.width > block_w { block_w = ln.width }
         }
         if out.total_height > block_h { block_h = out.total_height }
     } else {
         let fm = ui.tokens.RichMeasurer.metrics(m, block_style)
         let hh: i64 = line_height(fm, block_style)
-        let first_run: u32 = runs.len().to_u32()
+        let first_run: u32 = out_runs.len().to_u32()
         lines.push(LocalLine {
-            x: indent
+            x: 0i64
             y: 0i64
             w: 0i64
             h: hh
@@ -349,7 +414,117 @@ priv fn layout_block<M: ui.tokens.RichMeasurer>(
         })
         block_h = hh
     }
-    CachedBlock { hash, width: block_w, height: block_h, lines, runs }
+    RunsLayout { lines, runs: out_runs, width: block_w, height: block_h }
+}
+
+priv fn layout_table_block<M: ui.tokens.RichMeasurer>(
+    b: Block,
+    options: LayoutOptions,
+    max_width: i64,
+    m: M,
+) -> CachedBlock {
+    let hash = block_hash(b)
+    let t = b.table_model()
+    let rows = t.rows.len()
+    let cols0 = t.col_count()
+    let cols = if cols0 < 1u64 { 1u64 } else { cols0 }
+    let pad: i64 = 192i64
+    let col_w0 = max_width / cols.to_i64()
+    let col_w: i64 = if col_w0 < 1i64 { 1i64 } else { col_w0 }
+    let inner_w: i64 = if col_w > 2i64 * pad + 1i64 { col_w - 2i64 * pad } else { 1i64 }
+    let all_lines: Vec<LocalLine> = []
+    let all_runs: Vec<LocalRun> = []
+    let cells: Vec<LocalCell> = []
+    let y_cursor: i64 = 0i64
+    let max_w: i64 = cols.to_i64() * col_w
+    for r in 0..rows {
+        let layouts: Vec<RunsLayout> = []
+        let row_h: i64 = 0i64
+        for c in 0..cols {
+            let cell_runs: Vec<Run> = if c < t.rows[r].cells.len() {
+                t.rows[r].cells[c].runs.clone()
+            } else {
+                []
+            }
+            let rl = layout_runs(cell_runs, .Table, inner_w, options, m)
+            if rl.height > row_h { row_h = rl.height }
+            layouts.push(rl)
+        }
+        let total_h = row_h + 2i64 * pad
+        for c in 0..cols {
+            let cx = c.to_i64() * col_w
+            cells.push(LocalCell {
+                row: r.to_u32()
+                col: c.to_u32()
+                x: cx
+                y: y_cursor
+                w: col_w
+                h: total_h
+            })
+            let rl = layouts[c]
+            let line_base = all_lines.len().to_u32()
+            let run_base = all_runs.len().to_u32()
+            for li in 0..rl.lines.len() {
+                let ll = rl.lines[li]
+                all_lines.push(LocalLine {
+                    x: cx + pad + ll.x
+                    y: y_cursor + pad + ll.y
+                    w: ll.w
+                    h: ll.h
+                    baseline_y: y_cursor + pad + ll.baseline_y
+                    byte_start: ll.byte_start
+                    byte_end: ll.byte_end
+                    run_start: run_base + ll.run_start
+                    run_len: ll.run_len
+                    row: r.to_u32()
+                    col: c.to_u32()
+                })
+            }
+            for ri in 0..rl.runs.len() {
+                let rr = rl.runs[ri]
+                all_runs.push(LocalRun {
+                    x: cx + pad + rr.x
+                    y: y_cursor + pad + rr.y
+                    w: rr.w
+                    h: rr.h
+                    byte_start: rr.byte_start
+                    byte_len: rr.byte_len
+                    marks: rr.marks
+                    line: line_base + rr.line
+                    row: r.to_u32()
+                    col: c.to_u32()
+                })
+            }
+        }
+        y_cursor += total_h
+    }
+    CachedBlock { hash, width: max_w, height: y_cursor, lines: all_lines, runs: all_runs, cells }
+}
+
+priv fn layout_block<M: ui.tokens.RichMeasurer>(
+    b: Block,
+    options: LayoutOptions,
+    max_width: i64,
+    m: M,
+) -> CachedBlock {
+    if b.kind is .Table {
+        return layout_table_block(b, options, max_width, m)
+    }
+    let hash = block_hash(b)
+    let indent = indent_for(b.kind, b.indent, options)
+    let block_mw: i64 = if max_width > indent + 1i64 { max_width - indent } else { 1i64 }
+    let rl = layout_runs(b.runs, b.kind, block_mw, options, m)
+    let w = rl.width
+    let h = rl.height
+    let lines = rl.lines
+    let runs = rl.runs
+    for elem in mut lines {
+        elem.x += indent
+    }
+    for elem in mut runs {
+        elem.x += indent
+    }
+    CachedBlock { hash, width: indent + w, height: h, lines, runs, cells: [] }
 }
 
 /// Fill `lay` from block-local geometry, converting offsets to document coordinates.
@@ -357,6 +532,7 @@ priv fn fill_layout(mut lay: Layout, blocks: Vec<CachedBlock>, options: LayoutOp
     lay.blocks.clear()
     lay.lines.clear()
     lay.runs.clear()
+    lay.cells.clear()
     lay.options = options
     lay.width = 0i64
     lay.height = 0i64
@@ -383,6 +559,8 @@ priv fn fill_layout(mut lay: Layout, blocks: Vec<CachedBlock>, options: LayoutOp
                 byte_end: ll.byte_end
                 run_start: run_start + ll.run_start
                 run_len: ll.run_len
+                row: ll.row
+                col: ll.col
             })
         }
         for ri in 0..cb.runs.len() {
@@ -396,6 +574,20 @@ priv fn fill_layout(mut lay: Layout, blocks: Vec<CachedBlock>, options: LayoutOp
                 byte_len: lr.byte_len
                 marks: lr.marks
                 line: line_start + lr.line
+                row: lr.row
+                col: lr.col
+            })
+        }
+        for ci in 0..cb.cells.len() {
+            let lc = cb.cells[ci]
+            lay.cells.push(CellBox {
+                block: bi.to_u32()
+                row: lc.row
+                col: lc.col
+                x: lc.x
+                y: block_top + lc.y
+                w: lc.w
+                h: lc.h
             })
         }
         lay.blocks.push(BlockBox {
@@ -429,6 +621,7 @@ pub fn LayoutCache.new() -> LayoutCache {
             blocks: []
             lines: []
             runs: []
+            cells: []
             width: 0i64
             height: 0i64
             options: LayoutOptions.default()
@@ -464,7 +657,7 @@ pub fn LayoutCache.refresh<M: ui.tokens.RichMeasurer>(
     let next: Vec<CachedBlock> = Vec.with_capacity(doc.blocks.len())
     for bi in 0..doc.blocks.len() {
         let b = doc.blocks[bi]
-        let hash = block_hash(b.kind, b.indent, b.checked, b.runs)
+        let hash = block_hash(b)
         let found: Option<u64> = .None
         if bi < old_n && !used[bi] && c.blocks[bi].hash == hash {
             found = .Some(bi)
@@ -508,6 +701,7 @@ pub fn layout_with<M: ui.tokens.RichMeasurer>(
         blocks: []
         lines: []
         runs: []
+        cells: []
         width: 0i64
         height: 0i64
         options
@@ -535,25 +729,46 @@ pub fn caret_box_with<M: ui.tokens.RichMeasurer>(
     let bb = layout.blocks[p.block]
     let first = bb.line_start.to_u64()
     let end = first + bb.line_len.to_u64()
-    let chosen: u64 = for i in first..end {
+    let want_row = p.row.to_u32()
+    let want_col = p.col.to_u32()
+    let chosen: u64 = first
+    let found = false
+    for i in first..end {
         let ln = layout.lines[i]
-        let bs = ln.byte_start.to_u64()
-        let be = ln.byte_end.to_u64()
-        if p.byte >= bs && p.byte <= be { break i }
-    } else {
-        if end > first { end - 1u64 } else { first }
+        if ln.row == want_row && ln.col == want_col {
+            let bs = ln.byte_start.to_u64()
+            let be = ln.byte_end.to_u64()
+            if p.byte >= bs && p.byte <= be {
+                chosen = i
+                found = true
+                break
+            }
+        }
+    }
+    if !found {
+        for i in first..end {
+            let ln = layout.lines[i]
+            if ln.row == want_row && ln.col == want_col {
+                chosen = i
+                found = true
+            }
+        }
+    }
+    if !found && end > first {
+        chosen = end - 1u64
     }
     let ln = layout.lines[chosen]
     let x: i64 = ln.x
     let have = false
     let rs: u64 = ln.run_start.to_u64()
     let re: u64 = rs + ln.run_len.to_u64()
+    let probe = Pos { block: p.block, row: p.row, col: p.col, byte: 0 }
+    let text = doc.text_at(probe)
     for ri in rs..re {
         let rb = layout.runs[ri]
         let a: u64 = rb.byte_start.to_u64()
         let b: u64 = a + rb.byte_len.to_u64()
         if p.byte >= a && p.byte <= b {
-            let text = doc.blocks[p.block].text()
             let style = style_for(layout.options, doc.blocks[p.block].kind, rb.marks)
             let prefix: view str = text[a..p.byte]
             x = rb.x + ui.tokens.RichMeasurer.measure_text(m, prefix, style)
@@ -595,14 +810,50 @@ pub fn hit_test_with<M: ui.tokens.RichMeasurer>(
         if y >= layout.blocks[i].top { bi = i }
     }
     let bb = layout.blocks[bi]
+    let b = doc.blocks[bi]
     let first = bb.line_start.to_u64()
     let end = first + bb.line_len.to_u64()
     let li = first
-    for i in first..end {
-        if y >= layout.lines[i].y { li = i }
+    let row: u64 = 0
+    let col: u64 = 0
+    if b.kind is .Table {
+        let any_cell = false
+        for ci in 0..layout.cells.len() {
+            let c = layout.cells[ci]
+            if c.block.to_u64() != bi { continue }
+            if !any_cell {
+                row = c.row.to_u64()
+                any_cell = true
+            }
+            if y >= c.y { row = c.row.to_u64() }
+        }
+        let got_col = false
+        for ci in 0..layout.cells.len() {
+            let c = layout.cells[ci]
+            if c.block.to_u64() != bi || c.row.to_u64() != row { continue }
+            if !got_col {
+                col = c.col.to_u64()
+                got_col = true
+            }
+            if c.x <= x { col = c.col.to_u64() }
+        }
+        let found = false
+        for i in first..end {
+            let ln = layout.lines[i]
+            if ln.row.to_u64() != row || ln.col.to_u64() != col { continue }
+            if !found || y >= ln.y {
+                li = i
+                found = true
+            }
+        }
+    } else {
+        for i in first..end {
+            if y >= layout.lines[i].y { li = i }
+        }
     }
     let ln = layout.lines[li]
-    let text = doc.blocks[bi].text()
+    let probe = Pos { block: bi, row, col, byte: 0 }
+    let text = doc.text_at(probe)
     let rs: u64 = ln.run_start.to_u64()
     let re: u64 = rs + ln.run_len.to_u64()
     let any = false
@@ -612,7 +863,7 @@ pub fn hit_test_with<M: ui.tokens.RichMeasurer>(
         let a: u64 = rb.byte_start.to_u64()
         let b: u64 = a + rb.byte_len.to_u64()
         if x < rb.x {
-            return Pos { block: bi, byte: a }
+            return Pos { block: bi, row, col, byte: a }
         }
         let right = rb.x + rb.w
         if x <= right {
@@ -624,18 +875,18 @@ pub fn hit_test_with<M: ui.tokens.RichMeasurer>(
                 let part: view str = text[a..nb]
                 let x_right = rb.x + ui.tokens.RichMeasurer.measure_text(m, part, style)
                 if x < x_left + (x_right - x_left) / 2i64 {
-                    return Pos { block: bi, byte: cur }
+                    return Pos { block: bi, row, col, byte: cur }
                 }
                 cur = nb
                 x_left = x_right
             }
-            return Pos { block: bi, byte: b }
+            return Pos { block: bi, row, col, byte: b }
         }
     }
     if !any {
-        return Pos { block: bi, byte: ln.byte_start.to_u64() }
+        return Pos { block: bi, row, col, byte: ln.byte_start.to_u64() }
     }
-    Pos { block: bi, byte: ln.byte_end.to_u64() }
+    Pos { block: bi, row, col, byte: ln.byte_end.to_u64() }
 }
 
 /// Hit test with the built-in `ScalarMeasurer`.
