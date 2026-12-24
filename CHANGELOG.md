@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Editable tables: structured `Table` / `TableRow` / `TableCell` model with rich cell
+  runs (`Pos.row` / `Pos.col` cell coordinates), Markdown and HTML table round-trip
+  preserving cell marks/links, in-cell editing, Tab/Shift+Tab cell navigation, and
+  undoable row/column edit operations on `Editor` (`insert_row_above`/`below`,
+  `delete_row`, `insert_col_left`/`right`, `delete_col`).
+- Table layout as an aligned column grid (`Layout.cells`, per-cell wrapped lines/runs,
+  table-aware caret geometry and hit testing) with cell grid painting and rich JSON table
+  export.
+
 ## 0.3.0 — 2026-12-24
 
 ### Added

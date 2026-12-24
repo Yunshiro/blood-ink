@@ -361,6 +361,99 @@ test "word deletion removes whole words" {
     assert f.undo() && f.plain_text() == "one two three"
 }
 
+priv fn table_editor() -> ink.Editor {
+    let rows: Vec<Vec<str>> = []
+    rows.push(["A", "B"])
+    rows.push(["C", "D"])
+    let blocks: Vec<ink.Block> = []
+    blocks.push(ink.Block.table_from_rows(rows))
+    ink.Editor.new_doc(ink.Doc { blocks })
+}
+
+test "table cells edit and navigate with next and prev cell" {
+    let e = table_editor()
+    e.set_caret(ink.Pos { block: 0, row: 0, col: 0, byte: 1 }, false)
+    assert e.insert_text("X")
+    assert e.doc.blocks[0u64].table_model().cell_text(0u64, 0u64) == "AX"
+    assert e.caret == ink.Pos { block: 0, row: 0, col: 0, byte: 2 }
+    assert e.next_cell()
+    assert e.caret == ink.Pos { block: 0, row: 0, col: 1, byte: 0 }
+    assert e.insert_text("Y")
+    assert e.doc.blocks[0u64].table_model().cell_text(0u64, 1u64) == "YB"
+    assert e.next_cell()
+    assert e.caret == ink.Pos { block: 0, row: 1, col: 0, byte: 0 }
+    assert e.prev_cell()
+    assert e.caret == ink.Pos { block: 0, row: 0, col: 1, byte: 2 }
+    e.set_caret(ink.Pos { block: 0, row: 1, col: 1, byte: 1 }, false)
+    assert !e.next_cell()
+    e.set_caret(ink.Pos { block: 0, row: 0, col: 0, byte: 0 }, false)
+    assert !e.prev_cell()
+    e.set_caret(ink.Pos { block: 0, row: 0, col: 1, byte: 0 }, false)
+    assert e.backspace()
+    let t2 = e.doc.blocks[0u64].table_model()
+    assert t2.cell_text(0u64, 0u64) == "A"
+    assert t2.cell_text(0u64, 1u64) == "YB"
+}
+
+test "table row and column edits are undoable" {
+    let e = table_editor()
+    e.set_caret(ink.Pos { block: 0, row: 0, col: 1, byte: 1 }, false)
+    assert e.insert_row_below()
+    let t = e.doc.blocks[0u64].table_model()
+    assert t.row_count() == 3u64
+    assert t.cell_text(1u64, 0u64) == "" && t.cell_text(2u64, 1u64) == "D"
+    assert e.caret == ink.Pos { block: 0, row: 1, col: 1, byte: 0 }
+    assert e.undo()
+    assert e.doc.blocks[0u64].table_model().row_count() == 2u64
+    assert e.insert_col_right()
+    let t2 = e.doc.blocks[0u64].table_model()
+    assert t2.col_count() == 3u64
+    assert t2.cell_text(0u64, 1u64) == "B" && t2.cell_text(0u64, 2u64) == ""
+    assert e.caret == ink.Pos { block: 0, row: 0, col: 2, byte: 0 }
+    assert e.delete_col()
+    assert e.doc.blocks[0u64].table_model().col_count() == 2u64
+    assert e.insert_row_above()
+    let t3 = e.doc.blocks[0u64].table_model()
+    assert t3.row_count() == 3u64
+    assert t3.cell_text(0u64, 0u64) == "" && t3.cell_text(1u64, 0u64) == "A"
+    assert e.delete_row()
+    assert e.doc.blocks[0u64].table_model().row_count() == 2u64
+    assert e.insert_col_left()
+    assert e.doc.blocks[0u64].table_model().col_count() == 3u64
+    let blocks: Vec<ink.Block> = []
+    blocks.push(ink.Block.with_table(ink.Table.with_size(1u64, 1u64)))
+    let f = ink.Editor.new_doc(ink.Doc { blocks })
+    f.set_caret(ink.Pos { block: 0, row: 0, col: 0, byte: 0 }, false)
+    assert !f.delete_row() && !f.delete_col()
+}
+
+test "insert doc with a table block keeps the grid" {
+    let rows: Vec<Vec<str>> = []
+    rows.push(["A", "B"])
+    rows.push(["C", "D"])
+    let src_blocks: Vec<ink.Block> = []
+    src_blocks.push(ink.Block.table_from_rows(rows))
+    let src = ink.Doc { blocks: src_blocks }
+    let e = ink.Editor.new("")
+    assert e.insert_doc(src)
+    assert e.doc.blocks.len() == 1u64 && e.doc.blocks[0u64].kind == .Table
+    assert e.doc.blocks[0u64].table_model().cell_text(1u64, 1u64) == "D"
+    assert e.caret == ink.Pos { block: 0, row: 0, col: 0, byte: 0 }
+
+    let rows2: Vec<Vec<str>> = []
+    rows2.push(["X", "Y"])
+    let src2_blocks: Vec<ink.Block> = []
+    src2_blocks.push(ink.Block.table_from_rows(rows2))
+    let f = ink.Editor.new("ab")
+    f.set_caret(ink.Pos { block: 0, byte: 1 }, false)
+    assert f.insert_doc(ink.Doc { blocks: src2_blocks })
+    assert f.doc.blocks.len() == 3u64
+    assert f.doc.blocks[0u64].text() == "a"
+    assert f.doc.blocks[1u64].kind == .Table
+    assert f.doc.blocks[1u64].table_model().cell_text(0u64, 1u64) == "Y"
+    assert f.doc.blocks[2u64].text() == "b"
+}
+
 test "utf8 insert keeps caret on boundary" {
     let e = ink.Editor.new("")
     assert e.insert_text("你好")

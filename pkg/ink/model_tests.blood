@@ -161,6 +161,59 @@ test "range text spans blocks" {
     assert t == "cd\nef"
 }
 
+test "structured table model edits rows and columns" {
+    let rows: Vec<Vec<str>> = []
+    rows.push(["A", "B"])
+    rows.push(["C", "D"])
+    let b = ink.Block.table_from_rows(rows)
+    assert b.table is .Some(_)
+    let t = b.table_model()
+    assert t.row_count() == 2u64 && t.col_count() == 2u64
+    assert t.cell_text(0u64, 1u64) == "B"
+    assert t.cell_text(1u64, 0u64) == "C"
+    t.insert_row(1u64)
+    assert t.row_count() == 3u64
+    assert t.cell_text(1u64, 0u64) == ""
+    assert t.cell_text(2u64, 1u64) == "D"
+    assert t.remove_row(1u64)
+    assert t.row_count() == 2u64
+    t.insert_col(1u64)
+    assert t.col_count() == 3u64
+    assert t.cell_text(0u64, 1u64) == ""
+    assert t.cell_text(0u64, 2u64) == "B"
+    assert t.remove_col(1u64)
+    assert t.col_count() == 2u64
+    let single = ink.Table.with_size(1u64, 1u64)
+    assert !single.remove_row(0u64)
+    assert !single.remove_col(0u64)
+}
+
+test "table selections span cells and carry marks" {
+    let rows: Vec<Vec<str>> = []
+    rows.push(["A", "B"])
+    rows.push(["C", "D"])
+    let blocks: Vec<ink.Block> = []
+    blocks.push(ink.Block.table_from_rows(rows))
+    let d = ink.Doc { blocks }
+    let sel = ink.Selection {
+        anchor: ink.Pos { block: 0, row: 0, col: 0, byte: 0 }
+        caret: ink.Pos { block: 0, row: 0, col: 1, byte: 1 }
+    }
+    assert d.range_text(sel) == "A\tB"
+    d.set_mark_range(sel, .Bold, true)
+    let t = d.blocks[0u64].table_model()
+    assert t.rows[0u64].cells[0u64].runs[0u64].marks.bold
+    assert t.rows[0u64].cells[1u64].runs[0u64].marks.bold
+    assert !t.rows[1u64].cells[0u64].runs[0u64].marks.bold
+    let bs = ink.Pos { block: 0, row: 0, col: 1, byte: 0 }
+    let prev = d.prev_boundary(bs)
+    assert prev == ink.Pos { block: 0, row: 0, col: 0, byte: 1 }
+    let next = d.next_boundary(prev)
+    assert next == bs
+    let last = ink.Pos { block: 0, row: 1, col: 1, byte: 1 }
+    assert d.next_boundary(last) == last
+}
+
 test "doc clone is independent" {
     let d1 = ink.Doc.from_text("same")
     let d2 = d1.clone()

@@ -169,9 +169,8 @@ pub fn Editor.set_selection(mut e: Editor, anchor: Pos, caret: Pos) {
 }
 
 pub fn Editor.select_all(mut e: Editor) {
-    let last = if e.doc.blocks.is_empty() { 0 } else { e.doc.blocks.len() - 1 }
-    e.anchor = Pos { block: 0, byte: 0 }
-    e.caret = Pos { block: last, byte: e.doc.block_len(last) }
+    e.anchor = e.doc.block_start_pos(0)
+    e.caret = e.doc.end_pos()
     e.has_pending = false
     e.preedit = ""
     e.preedit_caret = 0u64
@@ -229,7 +228,7 @@ priv fn Editor.insert_raw(mut e: Editor, text: str, marks: Marks, link: str) {
         let line = lines[i]
         if !line.is_empty() {
             e.doc.insert_at_link(e.caret, line, marks, link)
-            e.caret = Pos { block: e.caret.block, byte: e.caret.byte + line.len() }
+            e.caret = Pos.with_byte(e.caret, e.caret.byte + line.len())
             e.anchor = e.caret
         }
     }
@@ -257,12 +256,54 @@ pub fn Editor.insert_text(mut e: Editor, text: str) -> bool {
     true
 }
 
+priv fn prev_delete_pos(d: Doc, p: Pos) -> Pos {
+    let prev = d.prev_boundary(p)
+    if prev == p { return p }
+    let at_cell_start = p.byte == 0u64 && d.is_table_block(p.block) && (p.col > 0u64 || p.row > 0u64)
+    if at_cell_start && d.is_table_block(prev.block) && prev.block == p.block {
+        let q = prev
+        let steps = 0u64
+        while q.byte == 0u64 && steps < 1024u64 {
+            let p2 = d.prev_boundary(q)
+            if p2 == q { return q }
+            q = p2
+            steps += 1u64
+        }
+        if q.byte == 0u64 { return q }
+        return d.prev_boundary(q)
+    }
+    prev
+}
+
+priv fn next_delete_pos(d: Doc, p: Pos) -> Pos {
+    let next = d.next_boundary(p)
+    if next == p { return p }
+    let cur_len = d.text_at(p).len()
+    let at_cell_end = p.byte >= cur_len && d.is_table_block(p.block)
+    if at_cell_end && d.is_table_block(next.block) && next.block == p.block {
+        let q = next
+        let steps = 0u64
+        while steps < 1024u64 {
+            let text = d.text_at(q)
+            if text.len() > q.byte {
+                return d.next_boundary(q)
+            }
+            let q2 = d.next_boundary(q)
+            if q2 == q { return q }
+            q = q2
+            steps += 1u64
+        }
+        return q
+    }
+    next
+}
+
 /// Delete one UTF-8 scalar before the caret, or the selection.
 pub fn Editor.backspace(mut e: Editor) -> bool {
     if e.anchor != e.caret {
         return e.delete_selection()
     }
-    let prev = e.doc.prev_boundary(e.caret)
+    let prev = prev_delete_pos(e.doc, e.caret)
     if prev == e.caret { return false }
     e.push_undo()
     e.doc.delete_range(prev, e.caret)
@@ -277,7 +318,7 @@ pub fn Editor.delete_forward(mut e: Editor) -> bool {
     if e.anchor != e.caret {
         return e.delete_selection()
     }
-    let next = e.doc.next_boundary(e.caret)
+    let next = next_delete_pos(e.doc, e.caret)
     if next == e.caret { return false }
     e.push_undo()
     e.doc.delete_range(e.caret, next)
@@ -320,11 +361,13 @@ pub fn Editor.select_word_at(mut e: Editor, pos: Pos) -> bool {
     true
 }
 
-/// Select the whole plain text of the block containing `pos`.
+/// Select the whole plain text of the block (all cells for a table) containing `pos`.
 pub fn Editor.select_block_at(mut e: Editor, pos: Pos) -> bool {
     if e.doc.blocks.is_empty() { return false }
     let p = e.doc.clamp_pos(pos)
-    e.set_selection(Pos { block: p.block, byte: 0 }, Pos { block: p.block, byte: e.doc.block_len(p.block) })
+    let a = e.doc.block_start_pos(p.block)
+    let b = e.doc.block_end_pos(p.block)
+    e.set_selection(a, b)
     true
 }
 
@@ -347,14 +390,55 @@ pub fn Editor.selected_doc(e: Editor) -> Doc {
     e.doc.slice_range(e.selection())
 }
 
+/// Insert a table as its own block at the caret, splitting surrounding text.
+priv fn Editor.insert_table_at_caret(mut e: Editor, table: Table) {
+    let p = e.doc.clamp_pos(e.caret)
+    let b = e.doc.blocks[p.block]
+    let cur_kind = b.kind
+    let cur_empty = cur_kind is .Paragraph && e.doc.block_len(p.block) == 0u64 && b.table is .None
+    if cur_empty {
+        e.doc.blocks[p.block] = Block.with_table(table)
+        e.caret = Pos { block: p.block, row: 0, col: 0, byte: 0 }
+        e.anchor = e.caret
+        return
+    }
+    if cur_kind is .Table {
+        let ix = p.block + 1u64
+        e.doc.insert_block_at(ix, Block.with_table(table))
+        e.caret = Pos { block: ix, row: 0, col: 0, byte: 0 }
+        e.anchor = e.caret
+        return
+    }
+    let len = e.doc.block_len(p.block)
+    if p.byte >= len && p.row == 0u64 && p.col == 0u64 {
+        let ix = p.block + 1u64
+        e.doc.insert_block_at(ix, Block.with_table(table))
+        e.caret = Pos { block: ix, row: 0, col: 0, byte: 0 }
+        e.anchor = e.caret
+        return
+    }
+    if p.byte > 0u64 {
+        e.caret = e.doc.split_block(p)
+        e.anchor = e.caret
+        let ix = e.caret.block
+        e.doc.insert_block_at(ix, Block.with_table(table))
+        e.caret = Pos { block: ix, row: 0, col: 0, byte: 0 }
+        e.anchor = e.caret
+        return
+    }
+    e.doc.insert_block_at(p.block, Block.with_table(table))
+    e.caret = Pos { block: p.block, row: 0, col: 0, byte: 0 }
+    e.anchor = e.caret
+}
+
 /// Insert a rich document at the caret, replacing any selection. The first
 /// block's runs merge inline; later blocks split into new blocks carrying
-/// their kinds, indentation, task state and images.
+/// their kinds, indentation, task state, images and tables.
 pub fn Editor.insert_doc(mut e: Editor, src: Doc) -> bool {
     if src.blocks.is_empty() { return false }
     let has_content = false
     for b in src.blocks {
-        if !b.runs.is_empty() || b.kind is .Rule || b.kind is .Image { has_content = true }
+        if !b.runs.is_empty() || b.kind is .Rule || b.kind is .Image || b.kind is .Table { has_content = true }
     }
     if !has_content { return false }
     e.push_undo()
@@ -363,22 +447,41 @@ pub fn Editor.insert_doc(mut e: Editor, src: Doc) -> bool {
     for bi in 0..src.blocks.len() {
         let sb = src.blocks[bi]
         if bi > 0u64 {
-            e.caret = e.doc.split_block(e.caret)
-            e.anchor = e.caret
+            let prev_pos = e.doc.clamp_pos(e.caret)
+            if e.doc.blocks[prev_pos.block].kind is .Table {
+                let ix = prev_pos.block + 1u64
+                e.doc.insert_block_at(ix, Block.new(.Paragraph))
+                e.caret = Pos { block: ix, row: 0, col: 0, byte: 0 }
+                e.anchor = e.caret
+            } else {
+                e.caret = e.doc.split_block(e.caret)
+                e.anchor = e.caret
+            }
+            if sb.kind is .Table {
+                let t = sb.table_model()
+                e.insert_table_at_caret(t)
+                continue
+            }
             let ix = e.caret.block
             e.doc.blocks[ix].kind = sb.kind
             e.doc.blocks[ix].indent = sb.indent
             e.doc.blocks[ix].checked = sb.checked
             e.doc.blocks[ix].url = sb.url.clone()
+            e.doc.blocks[ix].table = .None
         } else if !multi && (sb.kind is .Image || sb.kind is .Rule) {
             let ix = e.caret.block
             e.doc.blocks[ix].kind = sb.kind
             e.doc.blocks[ix].url = sb.url.clone()
         }
+        if sb.kind is .Table {
+            let t = sb.table_model()
+            e.insert_table_at_caret(t)
+            continue
+        }
         for r in sb.runs {
             if r.text.is_empty() { continue }
             e.doc.insert_at_link(e.caret, r.text, r.marks, r.link)
-            e.caret = Pos { block: e.caret.block, byte: e.caret.byte + r.text.len() }
+            e.caret = Pos.with_byte(e.caret, e.caret.byte + r.text.len())
             e.anchor = e.caret
         }
     }
@@ -513,6 +616,167 @@ pub fn Editor.toggle_task(mut e: Editor) -> bool {
     }
 }
 
+/// Move the caret to the next cell in the current table; false at the last cell.
+pub fn Editor.next_cell(mut e: Editor) -> bool {
+    let p = e.doc.clamp_pos(e.caret)
+    if !e.doc.is_table_block(p.block) { return false }
+    let t = e.doc.blocks[p.block].table_model()
+    if p.row >= t.rows.len() { return false }
+    let r = p.row
+    let c = p.col
+    let moved = false
+    if p.col + 1u64 < t.rows[p.row].cells.len() {
+        c = p.col + 1u64
+        moved = true
+    } else {
+        let rr = p.row + 1u64
+        while rr < t.rows.len() && !moved {
+            if t.rows[rr].cells.len() > 0u64 {
+                r = rr
+                c = 0u64
+                moved = true
+            }
+            rr += 1u64
+        }
+    }
+    if !moved { return false }
+    e.set_caret(Pos { block: p.block, row: r, col: c, byte: 0 }, false)
+    true
+}
+
+/// Move the caret to the previous cell in the current table; false at the first cell.
+pub fn Editor.prev_cell(mut e: Editor) -> bool {
+    let p = e.doc.clamp_pos(e.caret)
+    if !e.doc.is_table_block(p.block) { return false }
+    let t = e.doc.blocks[p.block].table_model()
+    if p.row >= t.rows.len() { return false }
+    let r = p.row
+    let c = p.col
+    let moved = false
+    if p.col > 0u64 {
+        c = p.col - 1u64
+        moved = true
+    } else if p.row > 0u64 {
+        let rr = p.row - 1u64
+        while !moved {
+            let n = t.rows[rr].cells.len()
+            if n > 0u64 {
+                r = rr
+                c = n - 1u64
+                moved = true
+            } else if rr == 0u64 {
+                break
+            } else {
+                rr -= 1u64
+            }
+        }
+    }
+    if !moved { return false }
+    let len = t.cell_text(r, c).len()
+    e.set_caret(Pos { block: p.block, row: r, col: c, byte: len }, false)
+    true
+}
+
+/// Insert an empty row above the caret's table row.
+pub fn Editor.insert_row_above(mut e: Editor) -> bool {
+    let p = e.doc.clamp_pos(e.caret)
+    if !e.doc.is_table_block(p.block) { return false }
+    let t = e.doc.blocks[p.block].table_model()
+    let at = p.row
+    t.insert_row(at)
+    e.push_undo()
+    e.doc.blocks[p.block].set_table_model(t)
+    let nc = e.doc.blocks[p.block].table_model().col_count()
+    let c = if nc > 0u64 && p.col >= nc { nc - 1u64 } else { p.col }
+    e.anchor = Pos { block: p.block, row: at, col: c, byte: 0 }
+    e.caret = e.anchor
+    e.after_change()
+    true
+}
+
+/// Insert an empty row below the caret's table row.
+pub fn Editor.insert_row_below(mut e: Editor) -> bool {
+    let p = e.doc.clamp_pos(e.caret)
+    if !e.doc.is_table_block(p.block) { return false }
+    let t = e.doc.blocks[p.block].table_model()
+    let at = p.row + 1u64
+    t.insert_row(at)
+    e.push_undo()
+    e.doc.blocks[p.block].set_table_model(t)
+    let nc = e.doc.blocks[p.block].table_model().col_count()
+    let c = if nc > 0u64 && p.col >= nc { nc - 1u64 } else { p.col }
+    e.anchor = Pos { block: p.block, row: at, col: c, byte: 0 }
+    e.caret = e.anchor
+    e.after_change()
+    true
+}
+
+/// Delete the caret's table row (refuses to delete the last row).
+pub fn Editor.delete_row(mut e: Editor) -> bool {
+    let p = e.doc.clamp_pos(e.caret)
+    if !e.doc.is_table_block(p.block) { return false }
+    let t = e.doc.blocks[p.block].table_model()
+    if !t.remove_row(p.row) { return false }
+    e.push_undo()
+    e.doc.blocks[p.block].set_table_model(t)
+    let nr = e.doc.blocks[p.block].table_model().row_count()
+    let r = if p.row >= nr { nr - 1u64 } else { p.row }
+    let nc = e.doc.blocks[p.block].table_model().col_count()
+    let c = if nc == 0u64 { 0u64 } else if p.col >= nc { nc - 1u64 } else { p.col }
+    e.anchor = Pos { block: p.block, row: r, col: c, byte: 0 }
+    e.caret = e.anchor
+    e.after_change()
+    true
+}
+
+/// Insert an empty column left of the caret's table column.
+pub fn Editor.insert_col_left(mut e: Editor) -> bool {
+    let p = e.doc.clamp_pos(e.caret)
+    if !e.doc.is_table_block(p.block) { return false }
+    let t = e.doc.blocks[p.block].table_model()
+    let at = p.col
+    t.insert_col(at)
+    e.push_undo()
+    e.doc.blocks[p.block].set_table_model(t)
+    e.anchor = Pos { block: p.block, row: p.row, col: at, byte: 0 }
+    e.caret = e.anchor
+    e.after_change()
+    true
+}
+
+/// Insert an empty column right of the caret's table column.
+pub fn Editor.insert_col_right(mut e: Editor) -> bool {
+    let p = e.doc.clamp_pos(e.caret)
+    if !e.doc.is_table_block(p.block) { return false }
+    let t = e.doc.blocks[p.block].table_model()
+    let at = p.col + 1u64
+    t.insert_col(at)
+    e.push_undo()
+    e.doc.blocks[p.block].set_table_model(t)
+    e.anchor = Pos { block: p.block, row: p.row, col: at, byte: 0 }
+    e.caret = e.anchor
+    e.after_change()
+    true
+}
+
+/// Delete the caret's table column (refuses to delete the last column).
+pub fn Editor.delete_col(mut e: Editor) -> bool {
+    let p = e.doc.clamp_pos(e.caret)
+    if !e.doc.is_table_block(p.block) { return false }
+    let t = e.doc.blocks[p.block].table_model()
+    if !t.remove_col(p.col) { return false }
+    e.push_undo()
+    e.doc.blocks[p.block].set_table_model(t)
+    let nc = e.doc.blocks[p.block].table_model().col_count()
+    let c = if nc == 0u64 { 0u64 } else if p.col >= nc { nc - 1u64 } else { p.col }
+    let nr = e.doc.blocks[p.block].table_model().row_count()
+    let r = if p.row >= nr { nr - 1u64 } else { p.row }
+    e.anchor = Pos { block: p.block, row: r, col: c, byte: 0 }
+    e.caret = e.anchor
+    e.after_change()
+    true
+}
+
 pub fn Editor.undo(mut e: Editor) -> bool {
     let prev = try { e.undo_stack.pop()? } catch { std.NotFound {} => return false }
     e.redo_stack.push(e.snapshot_of())
@@ -553,25 +817,26 @@ priv fn is_word_byte(b: u8) -> bool {
 
 priv fn word_left(d: Doc, p: Pos) -> Pos {
     let q = d.clamp_pos(p)
+    let text = d.text_at(q)
     if q.byte == 0 {
-        if q.block == 0 { return q }
-        let prev = q.block - 1
-        return word_left(d, Pos { block: prev, byte: d.block_len(prev) })
+        let prev = d.prev_boundary(q)
+        if prev == q { return q }
+        return word_left(d, prev)
     }
-    let text = d.blocks[q.block].text()
     let i = q.byte
     while i > 0 && !is_word_byte(text.byte(i - 1)) { i -= 1 }
     while i > 0 && is_word_byte(text.byte(i - 1)) { i -= 1 }
-    Pos { block: q.block, byte: i }
+    Pos.with_byte(q, i)
 }
 
 priv fn word_right(d: Doc, p: Pos) -> Pos {
     let q = d.clamp_pos(p)
-    let text = d.blocks[q.block].text()
+    let text = d.text_at(q)
     let len = text.len()
     if q.byte >= len {
-        if q.block + 1 >= d.blocks.len() { return q }
-        return Pos { block: q.block + 1, byte: 0 }
+        let next = d.next_boundary(q)
+        if next == q { return q }
+        return next
     }
     let i = q.byte
     if is_word_byte(text.byte(i)) {
@@ -579,40 +844,59 @@ priv fn word_right(d: Doc, p: Pos) -> Pos {
     } else {
         while i < len && !is_word_byte(text.byte(i)) { i += 1 }
     }
-    Pos { block: q.block, byte: i }
+    Pos.with_byte(q, i)
 }
 
 /// Move the caret by one motion; `extend` keeps the anchor for shift-selection.
 pub fn Editor.move_caret(mut e: Editor, motion: Motion, extend: bool) {
+    let cur = e.doc.clamp_pos(e.caret)
+    let is_table = e.doc.is_table_block(cur.block)
     let target: Pos = match motion {
-        .Left => e.doc.prev_boundary(e.caret)
-        .Right => e.doc.next_boundary(e.caret)
-        .WordLeft => word_left(e.doc, e.caret)
-        .WordRight => word_right(e.doc, e.caret)
+        .Left => e.doc.prev_boundary(cur)
+        .Right => e.doc.next_boundary(cur)
+        .WordLeft => word_left(e.doc, cur)
+        .WordRight => word_right(e.doc, cur)
         .Up => {
-            if e.caret.block == 0 {
-                Pos { block: 0, byte: 0 }
+            if is_table {
+                if cur.row > 0u64 {
+                    Pos { block: cur.block, row: cur.row - 1u64, col: cur.col, byte: cur.byte }
+                } else if cur.block == 0u64 {
+                    e.doc.block_start_pos(0u64)
+                } else {
+                    e.doc.block_end_pos(cur.block - 1u64)
+                }
+            } else if cur.block == 0u64 {
+                e.doc.block_start_pos(0u64)
             } else {
-                let b = e.caret.block - 1
-                Pos { block: b, byte: e.caret.byte }
+                Pos { block: cur.block - 1u64, byte: cur.byte }
             }
         }
         .Down => {
-            let last = if e.doc.blocks.is_empty() { 0 } else { e.doc.blocks.len() - 1 }
-            if e.caret.block >= last {
-                let b = e.doc.blocks.len() - 1
-                Pos { block: b, byte: e.doc.block_len(b) }
+            if is_table {
+                let t = e.doc.blocks[cur.block].table_model()
+                if cur.row + 1u64 < t.rows.len() {
+                    Pos { block: cur.block, row: cur.row + 1u64, col: cur.col, byte: cur.byte }
+                } else if cur.block + 1u64 < e.doc.blocks.len() {
+                    e.doc.block_start_pos(cur.block + 1u64)
+                } else {
+                    e.doc.block_end_pos(cur.block)
+                }
             } else {
-                Pos { block: e.caret.block + 1, byte: e.caret.byte }
+                let last = if e.doc.blocks.is_empty() { 0 } else { e.doc.blocks.len() - 1 }
+                if cur.block >= last {
+                    e.doc.block_end_pos(last)
+                } else {
+                    Pos { block: cur.block + 1u64, byte: cur.byte }
+                }
             }
         }
-        .Home => Pos { block: e.caret.block, byte: 0 }
-        .End => Pos { block: e.caret.block, byte: e.doc.block_len(e.caret.block) }
-        .DocStart => Pos { block: 0, byte: 0 }
-        .DocEnd => {
-            let last = if e.doc.blocks.is_empty() { 0 } else { e.doc.blocks.len() - 1 }
-            Pos { block: last, byte: e.doc.block_len(last) }
+        .Home => Pos.with_byte(cur, 0u64)
+        .End => {
+            let len = e.doc.text_at(cur).len()
+            Pos.with_byte(cur, len)
         }
+        .DocStart => e.doc.block_start_pos(0u64)
+        .DocEnd => e.doc.end_pos()
     }
     e.set_caret(target, extend)
 }
@@ -638,8 +922,7 @@ priv fn Editor.set_visual_pos(mut e: Editor, pos: Pos, extend: bool, keep_goal: 
 }
 
 priv fn doc_end_pos(d: Doc) -> Pos {
-    let last = if d.blocks.is_empty() { 0 } else { d.blocks.len() - 1 }
-    Pos { block: last, byte: d.block_len(last) }
+    d.end_pos()
 }
 
 priv fn Editor.move_vertical<M: ui.tokens.RichMeasurer>(
@@ -681,7 +964,7 @@ priv fn Editor.move_line_edge<M: ui.tokens.RichMeasurer>(
 ) {
     if layout.lines.is_empty() {
         if home {
-            e.set_visual_pos(Pos { block: 0, byte: 0 }, extend, false, 0i64)
+            e.set_visual_pos(e.doc.block_start_pos(0u64), extend, false, 0i64)
         } else {
             e.set_visual_pos(doc_end_pos(e.doc), extend, false, 0i64)
         }
@@ -695,7 +978,8 @@ priv fn Editor.move_line_edge<M: ui.tokens.RichMeasurer>(
     }
     let ln = layout.lines[li]
     let byte: u64 = if home { ln.byte_start.to_u64() } else { ln.byte_end.to_u64() }
-    e.set_visual_pos(Pos { block: ln.block.to_u64(), byte }, extend, false, 0i64)
+    let target = Pos { block: ln.block.to_u64(), row: ln.row.to_u64(), col: ln.col.to_u64(), byte }
+    e.set_visual_pos(target, extend, false, 0i64)
 }
 
 /// Move by visual lines and wrapped-line edges using the caller's layout and measurer.

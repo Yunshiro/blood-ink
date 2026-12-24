@@ -26,8 +26,9 @@ Working today:
 
 - Block model: paragraph, heading, quote, bullet list, numbered list, task-list items
   (`Block.checked`), nested lists (`Block.indent`, 0..15), code blocks, horizontal rules,
-  image blocks (`Block.url`), math blocks and tables (rows/cells in block plain text,
-  `Block.table_rows` / `Block.table_from_rows`).
+  image blocks (`Block.url`), math blocks and tables (`Block.table` holding `Table` /
+  `TableRow` / `TableCell` with rich cell runs; `Block.table_rows` / `Block.table_from_rows`
+  remain as flat-text helpers).
 - Inline marks: bold, italic, underline, strike, inline code, inline math; runs also carry
   a link target (`Run.link`). Marks can span blocks; selection and edits split runs as
   needed, and identical adjacent runs merge.
@@ -35,7 +36,10 @@ Working today:
   across blocks and by word, newline splits blocks, UTF-8 scalar-boundary caret steps;
   Tab/Shift+Tab indent/outdent list items, Enter continues a list (an empty nested item
   outdents; an empty top-level item returns to paragraph), and Cmd/Ctrl+Enter toggles a
-  task checkbox.
+  task checkbox. In tables the caret edits inside cells, Tab moves to the next cell,
+  Shift+Tab to the previous cell, and `Editor.insert_row_above` / `insert_row_below` /
+  `delete_row` / `insert_col_left` / `insert_col_right` / `delete_col` edit the grid with
+  undo support.
 - Undo/redo with a configurable snapshot limit and grouped edits (`Editor.begin_edit` /
   `end_edit`), caret motions by scalar/word/block, shift selection, select all.
 - Links: `Editor.set_link` / `clear_link`, `Doc.link_at`, `State.link_at`, Markdown
@@ -56,7 +60,9 @@ Working today:
   clipboard fallback when the host clipboard does not match the copied text.
 - Layout via `ui.tokens.rich_text.layout_rich`: wrapping, block spacing, list/quote
   indentation, hit testing and caret geometry; rule/image/math blocks render with
-  placeholder styling.
+  placeholder styling. Table blocks lay out as aligned column grids (`Layout.cells`),
+  wrapping each cell independently with equal-width columns, and caret hit testing maps
+  through cell row/column coordinates.
 - **Incremental layout cache** (`ink.LayoutCache`): `State` keeps the layout for the current
   document and width; unchanged blocks keep their measured geometry by content hash, and
   `view` paints the cached layout without laying out every frame.
@@ -102,7 +108,8 @@ Not implemented yet (known gaps):
   `State.remeasure(mut state, host)` and pass the live host handle to `apply`.
 - Italic is not visually slanted (the `ui.PaintText` face has no italic slot).
 - Markdown drops underline marks; HTML is a small lowercase-tag subset rather than a full
-  HTML5 parser or sanitizer; tables are stored as row/cell text (no per-cell rich layout).
+  HTML5 parser or sanitizer; tables use equal-width columns without header-cell styling
+  or nested tables.
 
 ## Using it in a project
 

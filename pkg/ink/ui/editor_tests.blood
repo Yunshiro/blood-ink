@@ -416,6 +416,25 @@ test "search bar mode, replace, internal scroll and spellcheck" {
     assert long.spell_dictionary == "hello"
 }
 
+test "tab moves between table cells in the UI" {
+    let rows: Vec<Vec<str>> = []
+    rows.push(["A", "B"])
+    let blocks: Vec<ink.Block> = []
+    blocks.push(ink.Block.table_from_rows(rows))
+    let ed = ink.Editor.new_doc(ink.Doc { blocks })
+    ed.set_caret(ink.Pos { block: 0, row: 0, col: 0, byte: 0 }, false)
+    let st = ink.ui.State.new(move ed, WIDTH_RAW)
+    let none = ui.Mods {}
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Tab, mods: none, repeat: false })
+    assert st.editor.caret == ink.Pos { block: 0, row: 0, col: 1, byte: 0 }
+    let _ = ink.ui.apply_editing(mut st, .Text { text: "X" })
+    assert st.editor.doc.blocks[0u64].table_model().cell_text(0u64, 1u64) == "XB"
+    let shift = ui.Mods { shift: true }
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Tab, mods: shift, repeat: false })
+    assert st.editor.caret == ink.Pos { block: 0, row: 0, col: 0, byte: 1 }
+    assert ink.ui.State.layout_height(st) > 0i64
+}
+
 test "input_event forwards composing caret" {
     let ev = ui.InputEvent {
         kind: .Composing { text: "ni", caret: 2u64 }

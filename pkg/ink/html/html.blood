@@ -201,13 +201,13 @@ pub fn serialize(doc: ink.Doc) -> str {
                 out.push("</div>\n")
             }
             .Table => {
-                let rows = b.table_rows()
+                let tbl = b.table_model()
                 out.push("<table>\n")
-                for row in rows {
+                for row in tbl.rows {
                     out.push("<tr>")
-                    for c in row {
+                    for cell in row.cells {
                         out.push("<td>")
-                        out.push(escape_html(c))
+                        out.push(inline_html(cell.runs))
                         out.push("</td>")
                     }
                     out.push("</tr>\n")
@@ -292,10 +292,10 @@ priv struct Parser {
     in_pre: bool
     pre_text: str
     in_table: bool
-    table_rows: Vec<Vec<str>>
-    cur_row: Vec<str>
+    table_rows: Vec<Vec<Vec<ink.Run>>>
+    cur_row: Vec<Vec<ink.Run>>
     in_cell: bool
-    cell_text: str
+    cell_runs: Vec<ink.Run>
 }
 
 priv fn Parser.new() -> Parser {
@@ -315,7 +315,7 @@ priv fn Parser.new() -> Parser {
         table_rows: []
         cur_row: []
         in_cell: false
-        cell_text: ""
+        cell_runs: []
     }
 }
 
@@ -357,6 +357,13 @@ priv fn Parser.current_link(p: Parser) -> str {
 }
 
 priv fn Parser.push_text(mut p: Parser, text: str) {
+    if p.in_table && p.in_cell {
+        if text.is_empty() { return }
+        let marks = p.marks
+        let link = p.current_link()
+        p.cell_runs.push(ink.Run { text: text.clone(), marks, link })
+        return
+    }
     let t: str = if p.checked is .Some(_) && p.runs.is_empty() { text.trim() } else { text }
     if t.is_empty() { return }
     let marks = p.marks
@@ -461,17 +468,21 @@ priv fn Parser.open_tag(mut p: Parser, name: str, body: str) {
         "td" => {
             if p.in_table {
                 p.in_cell = true
-                p.cell_text = ""
+                p.cell_runs = []
             }
         }
         "th" => {
             if p.in_table {
                 p.in_cell = true
-                p.cell_text = ""
+                p.cell_runs = []
             }
         }
         "br" => {
             if p.in_pre { p.pre_text.push("\n") }
+            else if p.in_table && p.in_cell {
+                let link = p.current_link()
+                p.cell_runs.push(ink.Run { text: "\n", marks: p.marks, link })
+            }
             else if p.open { p.runs.push(ink.Run { text: " ", marks: p.marks }) }
         }
         "input" => {
@@ -533,15 +544,13 @@ priv fn Parser.close_tag(mut p: Parser, name: str) {
         "div" => { if p.kind is .Math { p.flush() } }
         "td" => {
             if p.in_table && p.in_cell {
-                p.cur_row.push(p.cell_text.trim().clone())
-                p.cell_text = ""
+                p.cur_row.push(std.mem.take(mut p.cell_runs))
                 p.in_cell = false
             }
         }
         "th" => {
             if p.in_table && p.in_cell {
-                p.cur_row.push(p.cell_text.trim().clone())
-                p.cell_text = ""
+                p.cur_row.push(std.mem.take(mut p.cell_runs))
                 p.in_cell = false
             }
         }
@@ -554,7 +563,7 @@ priv fn Parser.close_tag(mut p: Parser, name: str) {
             if p.in_table {
                 p.in_table = false
                 p.in_cell = false
-                p.blocks.push(ink.Block.table_from_rows(std.mem.take(mut p.table_rows)))
+                p.blocks.push(ink.Block.table_from_runs_rows(std.mem.take(mut p.table_rows)))
             }
         }
         _ => {}
@@ -608,7 +617,10 @@ pub fn parse(html: str) -> ink.Doc {
             }
             let raw = html[i..end]
             if p.in_table {
-                if p.in_cell { p.cell_text.push(decode_entities(raw)) }
+                if p.in_cell {
+                    let text = decode_entities(raw)
+                    p.push_text(text)
+                }
             } else if p.in_pre {
                 p.pre_text.push(decode_entities(raw))
             } else {

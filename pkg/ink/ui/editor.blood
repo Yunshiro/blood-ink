@@ -257,98 +257,113 @@ pub fn State.remeasure(mut st: State, host: u64) -> bool needs { ui.WindowHost }
     changed
 }
 
+priv fn measure_runs(mut t: ink.MeasureTable, runs: Vec<ink.Run>, kind: ink.BlockKind, options: ink.LayoutOptions, host: u64) -> bool needs { ui.WindowHost } {
+    let changed = false
+    for r in runs {
+        if r.text.is_empty() { continue }
+        let style = ink.style_for(options, kind, r.marks)
+        let size_raw = style.size.raw
+        let face = t.face_for(style)
+        let size_pt = size_raw.to_f32() / 64.0
+        if !t.has_metrics(size_raw, face) {
+            let slots: [f32; 4] = [0.0; 4]
+            let got = ui.WindowHost.font_metrics(host, size_pt, face.to_u64(), mut slots)
+            if got == 4u64 {
+                let a = slots[0u64]
+                let d = slots[1u64]
+                let lead = slots[2u64]
+                let cap = slots[3u64]
+                if std.f32.is_finite(a) && a > 0.0 && std.f32.is_finite(d) && d >= 0.0 {
+                    let lead2: f32 = if std.f32.is_finite(lead) && lead >= 0.0 { lead } else { 0.0 }
+                    let cap2: f32 = if std.f32.is_finite(cap) && cap > 0.0 { cap } else { a * 0.7 }
+                    let fm = ui.tokens.RichFontMetrics {
+                        ascent: (a * 64.0).to_i64()
+                        descent: (d * 64.0).to_i64()
+                        leading: (lead2 * 64.0).to_i64()
+                        cap_height: (cap2 * 64.0).to_i64()
+                        x_height: (cap2 * 0.8 * 64.0).to_i64()
+                    }
+                    if t.set_metrics(size_raw, face, fm) { changed = true }
+                }
+            }
+        }
+        let text = r.text
+        let len = text.len()
+        let i: u64 = 0
+        let joined = false
+        while i < len {
+            let d = std.text.decode_char_bounded(text, i, len)
+            let n = d.len
+            if n == 0u64 { break }
+            let cp = d.c
+            if cp == 0x200Du32 {
+                joined = true
+                i += n
+                continue
+            }
+            if joined {
+                joined = false
+                i += n
+                continue
+            }
+            if ink.is_zero_width_scalar(cp) {
+                i += n
+                continue
+            }
+            if !t.has_width(size_raw, face, cp) {
+                let sub: view str = text[i..i + n]
+                let bytes = std.bytes.of_str(sub)
+                let view_bytes: [u8] = bytes.view_of()
+                let empty: [u8] = view_bytes[0u64..0u64]
+                let w = ui.WindowHost.measure_text(host, view_bytes, size_pt, face.to_u64(), empty)
+                if std.f32.is_finite(w) && w > 0.0 {
+                    if t.set_width(size_raw, face, cp, (w * 64.0).to_i64()) { changed = true }
+                }
+            }
+            i += n
+        }
+        // Populate exact host-shaped widths for every scalar-aligned slice of
+        // short runs, so kerning and ligatures are reflected in measured words,
+        // prefixes and caret geometry.
+        let bounds: Vec<u64> = []
+        bounds.push(0u64)
+        let k: u64 = 0
+        while k < len {
+            let dd = std.text.decode_char_bounded(text, k, len)
+            if dd.len == 0u64 { break }
+            k += dd.len
+            bounds.push(k)
+        }
+        if bounds.len() >= 2u64 && bounds.len() <= 33u64 {
+            // Measure each scalar-aligned slice directly through the host so
+            // kerning/ligatures never depend on prefix subtraction across a
+            // boundary, and the cache key belongs to the exact shaped text.
+            for a in 0..bounds.len() {
+                for bb in (a + 1u64)..bounds.len() {
+                    let sl: view str = text[bounds[a]..bounds[bb]]
+                    let w = host_measure_width(host, sl, size_pt, face)
+                    if w >= 0i64 && t.set_segment(sl, style, w) {
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
 priv fn measure_doc(mut t: ink.MeasureTable, doc: ink.Doc, options: ink.LayoutOptions, host: u64) -> bool needs { ui.WindowHost } {
     let changed = false
     for b in doc.blocks {
-        for r in b.runs {
-            if r.text.is_empty() { continue }
-            let style = ink.style_for(options, b.kind, r.marks)
-            let size_raw = style.size.raw
-            let face = t.face_for(style)
-            let size_pt = size_raw.to_f32() / 64.0
-            if !t.has_metrics(size_raw, face) {
-                let slots: [f32; 4] = [0.0; 4]
-                let got = ui.WindowHost.font_metrics(host, size_pt, face.to_u64(), mut slots)
-                if got == 4u64 {
-                    let a = slots[0u64]
-                    let d = slots[1u64]
-                    let lead = slots[2u64]
-                    let cap = slots[3u64]
-                    if std.f32.is_finite(a) && a > 0.0 && std.f32.is_finite(d) && d >= 0.0 {
-                        let lead2: f32 = if std.f32.is_finite(lead) && lead >= 0.0 { lead } else { 0.0 }
-                        let cap2: f32 = if std.f32.is_finite(cap) && cap > 0.0 { cap } else { a * 0.7 }
-                        let fm = ui.tokens.RichFontMetrics {
-                            ascent: (a * 64.0).to_i64()
-                            descent: (d * 64.0).to_i64()
-                            leading: (lead2 * 64.0).to_i64()
-                            cap_height: (cap2 * 64.0).to_i64()
-                            x_height: (cap2 * 0.8 * 64.0).to_i64()
-                        }
-                        if t.set_metrics(size_raw, face, fm) { changed = true }
-                    }
+        if b.kind is .Table {
+            let tbl = b.table_model()
+            for row in tbl.rows {
+                for cell in row.cells {
+                    if measure_runs(mut t, cell.runs, .Table, options, host) { changed = true }
                 }
             }
-            let text = r.text
-            let len = text.len()
-            let i: u64 = 0
-            let joined = false
-            while i < len {
-                let d = std.text.decode_char_bounded(text, i, len)
-                let n = d.len
-                if n == 0u64 { break }
-                let cp = d.c
-                if cp == 0x200Du32 {
-                    joined = true
-                    i += n
-                    continue
-                }
-                if joined {
-                    joined = false
-                    i += n
-                    continue
-                }
-                if ink.is_zero_width_scalar(cp) {
-                    i += n
-                    continue
-                }
-                if !t.has_width(size_raw, face, cp) {
-                    let sub: view str = text[i..i + n]
-                    let bytes = std.bytes.of_str(sub)
-                    let view_bytes: [u8] = bytes.view_of()
-                    let empty: [u8] = view_bytes[0u64..0u64]
-                    let w = ui.WindowHost.measure_text(host, view_bytes, size_pt, face.to_u64(), empty)
-                    if std.f32.is_finite(w) && w > 0.0 {
-                        if t.set_width(size_raw, face, cp, (w * 64.0).to_i64()) { changed = true }
-                    }
-                }
-                i += n
-            }
-            // Populate exact host-shaped widths for every scalar-aligned slice of
-            // short runs, so kerning and ligatures are reflected in measured words,
-            // prefixes and caret geometry.
-            let bounds: Vec<u64> = []
-            bounds.push(0u64)
-            let k: u64 = 0
-            while k < len {
-                let dd = std.text.decode_char_bounded(text, k, len)
-                if dd.len == 0u64 { break }
-                k += dd.len
-                bounds.push(k)
-            }
-            if bounds.len() >= 2u64 && bounds.len() <= 33u64 {
-                // Measure each scalar-aligned slice directly through the host so
-                // kerning/ligatures never depend on prefix subtraction across a
-                // boundary, and the cache key belongs to the exact shaped text.
-                for a in 0..bounds.len() {
-                    for bb in (a + 1u64)..bounds.len() {
-                        let sl: view str = text[bounds[a]..bounds[bb]]
-                        let w = host_measure_width(host, sl, size_pt, face)
-                        if w >= 0i64 && t.set_segment(sl, style, w) {
-                            changed = true
-                        }
-                    }
-                }
-            }
+        } else if measure_runs(mut t, b.runs, b.kind, options, host) {
+            changed = true
         }
     }
     changed
@@ -484,6 +499,20 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
                 radius: 6.0
             })
         }
+        if b.kind is .Table {
+            for ci in 0..lay.cells.len() {
+                let c = lay.cells[ci]
+                if c.block != bi.to_u32() { continue }
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(to_pt(c.x), yp(c.y, oy), 1.0, to_pt(c.h))
+                    fill: skin.quote_bar
+                })
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(to_pt(c.x), yp(c.y, oy), to_pt(c.w), 1.0)
+                    fill: skin.quote_bar
+                })
+            }
+        }
         if b.kind is .Rule {
             let _ = v.paint_rect(ui.PaintRect {
                 at: ui.Rect.new(0.0, yp(bb.top, oy) + to_pt(bb.height) * 0.5, to_pt(st.width), 1.0)
@@ -554,10 +583,6 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
         let e = sel.end()
         for bi in s.block..=e.block {
             if bi >= doc.blocks.len() { break }
-            let text = doc.blocks[bi].text()
-            let block_start = if bi == s.block { s.byte } else { 0 }
-            let block_end = if bi == e.block { e.byte } else { text.len() }
-            if block_end <= block_start { continue }
             let bb = lay.blocks[bi]
             let lfirst = bb.line_start.to_u64()
             let lend = lfirst + bb.line_len.to_u64()
@@ -569,9 +594,19 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
                     let rb = lay.runs[ri]
                     let a = rb.byte_start.to_u64()
                     let b = a + rb.byte_len.to_u64()
-                    let ov_a = if block_start > a { block_start } else { a }
-                    let ov_b = if block_end < b { block_end } else { b }
+                    let row = rb.row.to_u64()
+                    let col = rb.col.to_u64()
+                    let pos_a = ink.Pos { block: bi, row, col, byte: a }
+                    let pos_b = ink.Pos { block: bi, row, col, byte: b }
+                    if !pos_a.lt(e) || !s.lt(pos_b) { continue }
+                    let ov_a = if s.block == bi && s.row == row && s.col == col && s.byte > a { s.byte } else { a }
+                    let ov_b = if e.block == bi && e.row == row && e.col == col && e.byte < b { e.byte } else { b }
                     if ov_b > ov_a {
+                        let text = if doc.blocks[bi].kind is .Table {
+                            ink.Block.table_cell_text(doc.blocks[bi], row, col)
+                        } else {
+                            doc.blocks[bi].text()
+                        }
                         let style = ink.style_for(options, doc.blocks[bi].kind, rb.marks)
                         let pre_a: view str = text[a..ov_a]
                         let pre_b: view str = text[a..ov_b]
@@ -607,12 +642,22 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
         let bi = lay.lines[li].block.to_u64()
         if bi >= doc.blocks.len() { continue }
         let b = doc.blocks[bi]
-        let text = b.text()
+        let row = rb.row.to_u64()
+        let col = rb.col.to_u64()
+        let text = if b.kind is .Table {
+            ink.Block.table_cell_text(b, row, col)
+        } else {
+            b.text()
+        }
         let a = rb.byte_start.to_u64()
         let b_end = a + rb.byte_len.to_u64()
         if b_end > text.len() { continue }
         let style = ink.style_for(options, b.kind, rb.marks)
-        let link = b.link_covering(a)
+        let link = if b.kind is .Table {
+            b.table_link_covering(row, col, a)
+        } else {
+            b.link_covering(a)
+        }
         let mono = b.kind is .Code || b.kind is .Math || rb.marks.code || rb.marks.math
         let face: u8 = if mono {
             skin.faces.mono
@@ -651,6 +696,7 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
         for ms in misses {
             let bi = ms.anchor.block
             if bi >= doc.blocks.len() { continue }
+            if doc.blocks[bi].kind is .Table { continue }
             let text = doc.blocks[bi].text()
             let ra = ms.anchor.byte
             let rb_end = ms.caret.byte
@@ -1062,8 +1108,15 @@ priv fn apply_key_editing(mut st: State, key: ui.KeyIn, mods: ui.Mods) -> bool {
         }
         .Tab => {
             let b = st.editor.caret.block
+            let in_table = b < st.editor.doc.blocks.len() && st.editor.doc.is_table_block(b)
             let on_list = b < st.editor.doc.blocks.len() && is_list_kind(st.editor.doc.blocks[b].kind)
-            if on_list {
+            if in_table {
+                if mods.shift {
+                    st.editor.prev_cell()
+                } else {
+                    st.editor.next_cell()
+                }
+            } else if on_list {
                 if mods.shift { st.editor.outdent_block() } else { st.editor.indent_block() }
             } else if !mods.shift {
                 st.editor.insert_text("  ")
