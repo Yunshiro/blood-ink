@@ -1,6 +1,6 @@
 # blood-ink
 
-A structured rich-text editing toolkit for [Blood](https://github.com/anomalyco/blood) `0.0.19`,
+A structured rich-text editing toolkit for [Blood](https://github.com/anomalyco/blood),
 released as a plain Git repository (no central registry).
 
 ```text
@@ -169,7 +169,7 @@ document, drives pointer/keyboard/IME input, and checks cached layout and visual
 
 ## Develop
 
-Requirements: Blood `0.0.19` on `$PATH`, Clang 16+ for `pkg/ui` native builds.
+Requirements: Blood on `$PATH`, Clang 16+ for `pkg/ui` native builds.
 
 ```sh
 blood check
