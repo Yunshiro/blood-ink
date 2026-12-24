@@ -56,8 +56,8 @@ blood run core_tour.main     # run an example from the repo root
 
 One need = one Issue = one short branch = one PR = one release note.
 
-- Start from a task Issue (`.github/ISSUE_TEMPLATE/task.yml`) with acceptance criteria and
-  non-goals. Keep PRs ideally under ~400 changed lines; split work over ~2 days.
+- Start from a task Issue (`.github/ISSUE_TEMPLATE/task.yml`) with a clear "Done when"
+  criterion. Keep PRs ideally under ~400 changed lines; split work over ~2 days.
 - Fix a bug by writing a failing regression test first.
 - No drive-by refactors; file a separate Issue for new ideas.
 - When a review comment repeats, encode it in `REVIEW.md`, a lint rule, or a test.

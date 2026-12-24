@@ -6,36 +6,15 @@ body:
   - type: textarea
     id: problem
     attributes:
-      label: Problem / background
-      description: Why is this change needed?
-    validations:
-      required: true
-  - type: textarea
-    id: expected
-    attributes:
-      label: Expected outcome
+      label: What & why
+      description: What is the problem or need?
     validations:
       required: true
   - type: textarea
     id: acceptance
     attributes:
-      label: Acceptance criteria
-      description: Write verifiable items.
+      label: Done when
+      description: How will we know this is finished?
       placeholder: "- [ ] ..."
-    validations:
-      required: true
-  - type: textarea
-    id: non_goals
-    attributes:
-      label: Non-goals
-      description: What is explicitly out of scope for this task?
-  - type: dropdown
-    id: risk
-    attributes:
-      label: Risk level
-      options:
-        - Low
-        - Medium
-        - High
     validations:
       required: true
