@@ -48,6 +48,23 @@ test "measure table skips combining marks and ZWJ clusters" {
     assert ui.tokens.RichMeasurer.measure_text(t, zwj, style) == 448i64
 }
 
+test "measure table uses pre-shaped segment widths and flag clusters" {
+    let t = ink.MeasureTable.new()
+    let style = ui.tokens.TextStyle.default()
+    assert ui.tokens.RichMeasurer.measure_text(t, "fi", style) == 896i64
+    assert t.set_segment("fi", style, 800i64)
+    assert ui.tokens.RichMeasurer.measure_text(t, "fi", style) == 800i64
+    assert t.segment_count() == 1
+    let flag: Vec<u8> = [240u8, 159u8, 135u8, 186u8, 240u8, 159u8, 135u8, 184u8]
+    let fs = std.text.from_utf8(flag) ?? ""
+    assert ui.tokens.RichMeasurer.measure_text(t, fs, style) == 448i64
+}
+
+test "rtf export encodes astral scalars as surrogate pairs" {
+    let out = ink.export.rtf(ink.Doc.from_text("😀"))
+    assert out.contains("\\u-10179?\\u-8704?")
+}
+
 test "measure table uses custom face slots" {
     let faces = ink.FontFaces { regular: 16u8, bold: 17u8, mono: 18u8 }
     let t = ink.MeasureTable.with_faces(faces)

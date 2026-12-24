@@ -11,6 +11,7 @@ priv fn kind_tag(k: ink.BlockKind) -> str {
         .Rule => "hr"
         .Image => "img"
         .Math => "math"
+        .Table => "table"
     }
 }
 
@@ -199,6 +200,39 @@ test "links, math, images and rules parse and serialize" {
     assert out.contains("\n---\n")
     assert out.contains("$$$$x^2$$$$")
     assert ink.markdown.serialize(ink.markdown.parse(out)) == out
+}
+
+test "tables roundtrip in markdown" {
+    let md = "| Name | Qty |\n| --- | --- |\n| Apple | 2 |\n| Pear | 5 |"
+    let d = ink.markdown.parse(md)
+    assert d.blocks.len() == 1
+    assert d.blocks[0u64].kind == .Table
+    let rows = d.blocks[0u64].table_rows()
+    assert rows.len() == 3
+    assert rows[0u64][0u64] == "Name" && rows[0u64][1u64] == "Qty"
+    assert rows[1u64][0u64] == "Apple" && rows[1u64][1u64] == "2"
+    let out = ink.markdown.serialize(d)
+    assert out == md
+    assert ink.markdown.serialize(ink.markdown.parse(out)) == md
+}
+
+test "pipe paragraph followed by rule is not a table" {
+    let d = ink.markdown.parse("a | b\n---")
+    assert d.blocks.len() == 2
+    assert d.blocks[0u64].kind == .Paragraph && d.blocks[0u64].text() == "a | b"
+    assert d.blocks[1u64].kind == .Rule
+}
+
+test "table cells escape literal pipes" {
+    let html = "<table><tr><td>a | b</td><td>c</td></tr></table>"
+    let d = ink.html.parse(html)
+    let rows = d.blocks[0u64].table_rows()
+    assert rows.len() == 1 && rows[0u64].len() == 2
+    assert rows[0u64][0u64] == "a | b" && rows[0u64][1u64] == "c"
+    let out = ink.html.serialize(d)
+    assert out.contains("<td>a | b</td><td>c</td>")
+    let back = ink.html.parse(out)
+    assert back.blocks[0u64].table_rows()[0u64][0u64] == "a | b"
 }
 
 test "crlf input normalizes" {

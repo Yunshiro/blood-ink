@@ -308,6 +308,35 @@ test "find and replace work next and all" {
     assert e.replace_all("", "z") == 0u64
 }
 
+test "sync hub revisions and three way merge" {
+    let hub = ink.SyncHub.new(ink.Doc.from_text("a"))
+    assert hub.frame().rev == 0u64
+    let e = ink.Editor.new("a")
+    e.set_caret(ink.Pos { block: 0, byte: 1 }, false)
+    e.insert_text("b")
+    let f1 = hub.publish(e.doc)
+    assert f1.rev == 1u64
+    let f2 = hub.publish(e.doc)
+    assert f2.rev == 1u64
+    let pane = ink.Editor.new("x")
+    let seen = pane.apply_sync(f1, 0u64)
+    assert seen == 1u64 && pane.plain_text() == "ab"
+    assert pane.apply_sync(f1, seen) == 1u64
+
+    let base = ink.Doc.from_text("a\nb")
+    let local = ink.Doc.from_text("A\nb")
+    let remote = ink.Doc.from_text("a\nB")
+    let merged = base.merge3(local, remote)
+    assert merged.to_text() == "A\nB"
+    let conflict = ink.Doc.from_text("a").merge3(ink.Doc.from_text("X"), ink.Doc.from_text("Y"))
+    assert conflict.to_text() == "X\nY"
+    let base2 = ink.Doc.from_text("a\nb")
+    let local_del = ink.Doc.from_text("b")
+    assert base2.merge3(local_del, base2).to_text() == "b"
+    let remote_del = ink.Doc.from_text("a")
+    assert base2.merge3(base2, remote_del).to_text() == "a"
+}
+
 test "spellcheck reports unknown words" {
     let d = ink.Doc.from_text("hello wrld hello")
     let found = d.misspelled_words("hello world")

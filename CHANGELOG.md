@@ -26,6 +26,15 @@
   sequences.
 - `examples/` packages (`core_tour`, `md_plain`, `ui_editor`), CI workflow and tag-based
   release workflow.
+- Tables across model/layout/Markdown (`| a | b |` pipes) and HTML (`<table>`), plus
+  `ink.export` RTF/JSON exporters and `ink.export_tests`.
+- Collaboration primitives: `SyncFrame`, `SyncHub`, `Editor.apply_sync`,
+  `State.apply_sync`, and block-level `Doc.merge3`.
+- Host-shaped slice cache in `MeasureTable` (`set_segment`/`segment_count`) for kerning
+  and ligatures from direct host slice widths; flag-pair cluster fallback.
+- UI: internal scroll viewport with wheel and drag-edge auto-scroll, native accessibility
+  `View.describe`, search/replace overlay (Cmd/Ctrl+F, Tab, Enter, Esc), spellcheck
+  squiggles driven by `State.spell_dictionary`.
 
 ### Changed
 

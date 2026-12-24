@@ -73,6 +73,13 @@ pub struct State {
     pub dragging: bool
     pub read_only: bool
     pub placeholder: str
+    pub viewport_h: i64
+    pub scroll_top: i64
+    pub spell_dictionary: str
+    pub search_open: bool
+    pub search_query: str
+    pub replace_query: str
+    pub search_replace_mode: bool
     width: i64
     table: ink.MeasureTable
     cache: ink.LayoutCache
@@ -93,6 +100,13 @@ pub fn State.new_fonted(move editor: ink.Editor, width_raw: i64, faces: ink.Font
         dragging: false
         read_only: false
         placeholder: ""
+        viewport_h: 0i64
+        scroll_top: 0i64
+        spell_dictionary: ""
+        search_open: false
+        search_query: ""
+        replace_query: ""
+        search_replace_mode: false
         width: width_raw
         table: ink.MeasureTable.with_faces(faces)
         cache: ink.LayoutCache.new()
@@ -112,6 +126,13 @@ pub fn State.new_hosted(move editor: ink.Editor, width_raw: i64, host: u64) -> S
 
 priv fn State.relayout(mut st: State) {
     st.cache.refresh(st.editor.doc, st.width, ink.LayoutOptions.default(), st.table)
+    let max_top: i64 = if st.viewport_h > 0i64 && st.cache.layout.height > st.viewport_h {
+        st.cache.layout.height - st.viewport_h
+    } else {
+        0i64
+    }
+    if st.scroll_top > max_top { st.scroll_top = max_top }
+    if st.scroll_top < 0i64 { st.scroll_top = 0i64 }
 }
 
 /// Change the content width in `Pt64` units; returns true when a relayout ran.
@@ -159,8 +180,50 @@ pub fn State.accessibility_text(st: State) -> str {
     st.editor.plain_text()
 }
 
+/// Enable internal scrolling with a fixed viewport height in raw `Pt64` units
+/// (0 restores host-scroll mode). Clamps `scroll_top` to the new range.
+pub fn State.set_viewport_h(mut st: State, viewport_h_raw: i64) {
+    st.viewport_h = if viewport_h_raw < 0i64 { 0i64 } else { viewport_h_raw }
+    let _ = st.scroll_by(0i64)
+}
+
+/// Scroll the internal viewport by `dy_raw` (clamped); returns true when it moved.
+pub fn State.scroll_by(mut st: State, dy_raw: i64) -> bool {
+    let max_top: i64 = if st.viewport_h > 0i64 && st.cache.layout.height > st.viewport_h {
+        st.cache.layout.height - st.viewport_h
+    } else { 0i64 }
+    let old = st.scroll_top
+    let next = old + dy_raw
+    if next < 0i64 { next = 0i64 }
+    if next > max_top { next = max_top }
+    st.scroll_top = next
+    next != old
+}
+
+/// Keep the caret inside the internal viewport (when one is enabled).
+pub fn State.ensure_caret_visible(mut st: State) -> bool {
+    if st.viewport_h <= 0i64 { return false }
+    let target = State.scroll_caret_into_view(st, st.viewport_h, st.scroll_top)
+    if target == st.scroll_top { return false }
+    st.scroll_top = target
+    true
+}
+
+/// Current misspelled word selections using `st.spell_dictionary`.
+pub fn State.misspelled(st: State) -> Vec<ink.Selection> {
+    st.editor.doc.misspelled_words(st.spell_dictionary)
+}
+
+/// Apply a remote collaboration frame when newer than `seen_rev`.
+pub fn State.apply_sync(mut st: State, frame: ink.SyncFrame, seen_rev: u64) -> u64 {
+    let before = st.editor.rev
+    let next = st.editor.apply_sync(frame, seen_rev)
+    if st.editor.rev != before { st.relayout() }
+    next
+}
+
 /// Scroll top (raw `Pt64`) that keeps the caret inside `viewport_h_raw` when starting
-/// from `scroll_top_raw`; use it to drive the host's scroll view.
+/// from `scroll_top_raw`; use it to drive the host's scroll view or internal viewport.
 pub fn State.scroll_caret_into_view(st: State, viewport_h_raw: i64, scroll_top_raw: i64) -> i64 {
     let cb = st.caret_box()
     let vh: i64 = if viewport_h_raw < 1i64 { 1i64 } else { viewport_h_raw }
@@ -178,7 +241,7 @@ pub fn State.scroll_caret_into_view(st: State, viewport_h_raw: i64, scroll_top_r
 
 /// Link target at a point in editor-local points, or "" when none.
 pub fn State.link_at(st: State, x: f32, y: f32) -> str {
-    let p = ink.hit_test_with(st.cache.layout, st.editor.doc, to_raw(x), to_raw(y), st.table)
+    let p = ink.hit_test_with(st.cache.layout, st.editor.doc, to_raw(x), to_raw(y) + st.scroll_top, st.table)
     st.editor.doc.link_at(p)
 }
 
@@ -260,9 +323,43 @@ priv fn measure_doc(mut t: ink.MeasureTable, doc: ink.Doc, options: ink.LayoutOp
                 }
                 i += n
             }
+            // Populate exact host-shaped widths for every scalar-aligned slice of
+            // short runs, so kerning and ligatures are reflected in measured words,
+            // prefixes and caret geometry.
+            let bounds: Vec<u64> = []
+            bounds.push(0u64)
+            let k: u64 = 0
+            while k < len {
+                let dd = std.text.decode_char_bounded(text, k, len)
+                if dd.len == 0u64 { break }
+                k += dd.len
+                bounds.push(k)
+            }
+            if bounds.len() >= 2u64 && bounds.len() <= 33u64 {
+                // Measure each scalar-aligned slice directly through the host so
+                // kerning/ligatures never depend on prefix subtraction across a
+                // boundary, and the cache key belongs to the exact shaped text.
+                for a in 0..bounds.len() {
+                    for bb in (a + 1u64)..bounds.len() {
+                        let sl: view str = text[bounds[a]..bounds[bb]]
+                        let w = host_measure_width(host, sl, size_pt, face)
+                        if w >= 0i64 && t.set_segment(sl, style, w) {
+                            changed = true
+                        }
+                    }
+                }
+            }
         }
     }
     changed
+}
+
+priv fn host_measure_width(host: u64, sub: view str, size_pt: f32, face: u8) -> i64 needs { ui.WindowHost } {
+    let bytes = std.bytes.of_str(sub)
+    let vb: [u8] = bytes.view_of()
+    let empty: [u8] = vb[0u64..0u64]
+    let w = ui.WindowHost.measure_text(host, vb, size_pt, face.to_u64(), empty)
+    if std.f32.is_finite(w) && w >= 0.0 { (w * 64.0).to_i64() } else { -1i64 }
 }
 
 /// Semantic input messages emitted by `view` and consumed by `apply`.
@@ -276,10 +373,15 @@ pub enum Event {
     Composing { text: str, caret: u64 }
     Focus
     Blur
+    Wheel { dy: f32 }
 }
 
 priv fn to_pt(raw: i64) -> f32 {
     (raw.to_f64() / 64.0).to_f32()
+}
+
+priv fn yp(raw: i64, oy: i64) -> f32 {
+    to_pt(raw - oy)
 }
 
 priv fn to_raw(pt: f32) -> i64 {
@@ -289,6 +391,17 @@ priv fn to_raw(pt: f32) -> i64 {
 /// The event sent to your `Msg` for further routing. Non-left presses, the wheel,
 /// hover moves when not dragging, and unknown kinds pass through to `ui`.
 pub fn input_event<Msg>(move e: ui.InputEvent, dragging: bool, to_msg: fn(Event) -> Msg) -> ui.Reply<Msg> {
+    input_event_mode(move e, dragging, false, to_msg)
+}
+
+/// Internal variant of `input_event`: when `internal_scroll` is true, wheel
+/// events are delivered to the widget as `Event.Wheel` instead of passing through.
+priv fn input_event_mode<Msg>(
+    move e: ui.InputEvent,
+    dragging: bool,
+    internal_scroll: bool,
+    to_msg: fn(Event) -> Msg,
+) -> ui.Reply<Msg> {
     let x = e.x
     let y = e.y
     let mods = e.mods
@@ -314,6 +427,13 @@ pub fn input_event<Msg>(move e: ui.InputEvent, dragging: bool, to_msg: fn(Event)
         .Composing { text, caret } => .Send(to_msg(.Composing { text, caret })),
         .Focus => .Send(to_msg(.Focus)),
         .Blur => .Send(to_msg(.Blur)),
+        .Wheel { dx: _, dy, precise: _ } => {
+            if internal_scroll {
+                .Send(to_msg(.Wheel { dy }))
+            } else {
+                .Pass
+            }
+        }
         _ => .Pass,
     }
 }
@@ -328,17 +448,20 @@ pub fn view<Msg>(
     to_msg: fn(Event) -> Msg,
 ) {
     let h_pt = to_pt(st.cache.layout.height)
-    let root_st = v.style(ui.Style { bg: .Some(skin.bg) })
+    let outer_h_pt = if st.viewport_h > 0i64 { to_pt(st.viewport_h) } else { if h_pt < 1.0 { 1.0 } else { h_pt } }
+    let root_st = v.style(ui.Style { bg: .Some(skin.bg), clip_children: true })
     let dragging = st.dragging
+    let inner_scroll = st.viewport_h > 0i64
     v.stack(key, ui.Box {
         w: .Fill
-        h: .Fixed(if h_pt < 1.0 { 1.0 } else { h_pt })
+        h: .Fixed(outer_h_pt)
         style: root_st
     }, |mut v| {
         paint_all(mut v, st, skin)
         v.spacer("hit", .Fill, .Fill)
     })
-    v.on_input({ move e => ink.ui.input_event(move e, dragging, to_msg) })
+    v.describe(if st.read_only { ui.READ_ONLY } else { 0u8 }, st.editor.plain_text())
+    v.on_input({ move e => ink.ui.input_event_mode(move e, dragging, inner_scroll, to_msg) })
 }
 
 priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
@@ -347,29 +470,30 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
     let lay = st.cache.layout
     let meas = st.table
     let options = lay.options
+    let oy = st.scroll_top
     // Block backgrounds, quote bars and list markers.
     let nums: Vec<u64> = Vec.filled(16u64, 0u64)
     for bi in 0..doc.blocks.len() {
         let b = doc.blocks[bi]
         let bb = lay.blocks[bi]
         let b_lvl: i64 = if b.indent > 15u8 { 15i64 } else { b.indent.to_i64() }
-        if b.kind is .Code || b.kind is .Math || b.kind is .Image {
+        if b.kind is .Code || b.kind is .Math || b.kind is .Image || b.kind is .Table {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(0.0, to_pt(bb.top), to_pt(st.width), to_pt(bb.height))
+                at: ui.Rect.new(0.0, yp(bb.top, oy), to_pt(st.width), to_pt(bb.height))
                 fill: skin.code_bg
                 radius: 6.0
             })
         }
         if b.kind is .Rule {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(0.0, to_pt(bb.top) + to_pt(bb.height) * 0.5, to_pt(st.width), 1.0)
+                at: ui.Rect.new(0.0, yp(bb.top, oy) + to_pt(bb.height) * 0.5, to_pt(st.width), 1.0)
                 fill: skin.quote_bar
             })
         }
         if b.kind is .Quote {
             let x = to_pt(options.quote_indent * b_lvl)
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(x, to_pt(bb.top), 3.0, to_pt(bb.height))
+                at: ui.Rect.new(x, yp(bb.top, oy), 3.0, to_pt(bb.height))
                 fill: skin.quote_bar
                 radius: 1.5
             })
@@ -392,7 +516,7 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
                         .None => skin.muted
                     }
                     let _ = v.paint_text(label, ui.PaintText {
-                        at: ui.Rect.new(marker_x, to_pt(ln.y), marker_w, to_pt(ln.h))
+                        at: ui.Rect.new(marker_x, yp(ln.y, oy), marker_w, to_pt(ln.h))
                         color
                         font: marker_font
                     })
@@ -407,7 +531,7 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
                     let label = std.text.show(nums[lvl_ix])
                     label.push(".")
                     let _ = v.paint_text(label, ui.PaintText {
-                        at: ui.Rect.new(marker_x, to_pt(ln.y), marker_w, to_pt(ln.h))
+                        at: ui.Rect.new(marker_x, yp(ln.y, oy), marker_w, to_pt(ln.h))
                         color: skin.muted
                         font: marker_font
                     })
@@ -455,7 +579,7 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
                         let xb = rb.x + ui.tokens.RichMeasurer.measure_text(meas, pre_b, style)
                         if xb > xa {
                             let _ = v.paint_rect(ui.PaintRect {
-                                at: ui.Rect.new(to_pt(xa), to_pt(ln.y), to_pt(xb - xa), to_pt(ln.h))
+                                at: ui.Rect.new(to_pt(xa), yp(ln.y, oy), to_pt(xb - xa), to_pt(ln.h))
                                 fill: skin.selection
                             })
                         }
@@ -469,7 +593,7 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
         let rb = lay.runs[i]
         if rb.marks.code {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(to_pt(rb.x), to_pt(rb.y), to_pt(rb.w), to_pt(rb.h))
+                at: ui.Rect.new(to_pt(rb.x), yp(rb.y, oy), to_pt(rb.w), to_pt(rb.h))
                 fill: skin.code_bg
                 radius: 3.0
             })
@@ -504,28 +628,77 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
         }
         let part: view str = text[a..b_end]
         let _ = v.paint_text(part, ui.PaintText {
-            at: ui.Rect.new(to_pt(rb.x), to_pt(rb.y), to_pt(rb.w), to_pt(rb.h))
+            at: ui.Rect.new(to_pt(rb.x), yp(rb.y, oy), to_pt(rb.w), to_pt(rb.h))
             color
             font: ui.Font.sized(to_pt(style.size.raw), face)
         })
         if rb.marks.underline || !link.is_empty() {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(to_pt(rb.x), to_pt(rb.y + rb.h) - 1.0, to_pt(rb.w), 1.0)
+                at: ui.Rect.new(to_pt(rb.x), yp(rb.y + rb.h, oy) - 1.0, to_pt(rb.w), 1.0)
                 fill: color
             })
         }
         if rb.marks.strike {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(to_pt(rb.x), to_pt(rb.y) + to_pt(rb.h) * 0.55, to_pt(rb.w), 1.0)
+                at: ui.Rect.new(to_pt(rb.x), yp(rb.y, oy) + to_pt(rb.h) * 0.55, to_pt(rb.w), 1.0)
                 fill: color
             })
+        }
+    }
+    // Spellcheck squiggles.
+    if !st.spell_dictionary.is_empty() {
+        let misses = doc.misspelled_words(st.spell_dictionary)
+        for ms in misses {
+            let bi = ms.anchor.block
+            if bi >= doc.blocks.len() { continue }
+            let text = doc.blocks[bi].text()
+            let ra = ms.anchor.byte
+            let rb_end = ms.caret.byte
+            let bb = lay.blocks[bi]
+            let lfirst = bb.line_start.to_u64()
+            let lend = lfirst + bb.line_len.to_u64()
+            for li in lfirst..lend {
+                let ln = lay.lines[li]
+                let rfirst = ln.run_start.to_u64()
+                let rend = rfirst + ln.run_len.to_u64()
+                for ri in rfirst..rend {
+                    let rb = lay.runs[ri]
+                    let a = rb.byte_start.to_u64()
+                    let b = a + rb.byte_len.to_u64()
+                    let oa = if ra > a { ra } else { a }
+                    let ob = if rb_end < b { rb_end } else { b }
+                    if ob > oa {
+                        let style = ink.style_for(options, doc.blocks[bi].kind, rb.marks)
+                        let pa: view str = text[a..oa]
+                        let pb: view str = text[a..ob]
+                        let xa = rb.x + ui.tokens.RichMeasurer.measure_text(meas, pa, style)
+                        let xb = rb.x + ui.tokens.RichMeasurer.measure_text(meas, pb, style)
+                        if xb > xa {
+                            let x = to_pt(xa)
+                            let xend = to_pt(xb)
+                            let wi: u64 = 0
+                            let ybase = yp(ln.y + ln.h, oy) - 2.0
+                            while x < xend {
+                                let w: f32 = if xend - x < 4.0 { xend - x } else { 4.0 }
+                                let dy: f32 = if wi % 2u64 == 0u64 { 0.0 } else { 1.6 }
+                                let _ = v.paint_rect(ui.PaintRect {
+                                    at: ui.Rect.new(x, ybase + dy, w, 1.2)
+                                    fill: skin.accent
+                                })
+                                x += 4.0
+                                wi += 1u64
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     // Caret.
     let cb = ink.caret_box_with(lay, doc, ed.caret, meas)
     if !st.read_only {
         let _ = v.paint_rect(ui.PaintRect {
-            at: ui.Rect.new(to_pt(cb.x), to_pt(cb.y), 1.5, to_pt(cb.h))
+            at: ui.Rect.new(to_pt(cb.x), yp(cb.y, oy), 1.5, to_pt(cb.h))
             fill: skin.caret
             radius: 0.75
         })
@@ -535,13 +708,33 @@ priv fn paint_all<Msg>(mut v: ui.View<Msg>, st: State, skin: Skin) {
         let style = ink.style_for(options, .Paragraph, ink.Marks.none())
         let w = ui.tokens.RichMeasurer.measure_text(meas, ed.preedit, style)
         let _ = v.paint_text(ed.preedit, ui.PaintText {
-            at: ui.Rect.new(to_pt(cb.x), to_pt(cb.y), to_pt(w), to_pt(cb.h))
+            at: ui.Rect.new(to_pt(cb.x), yp(cb.y, oy), to_pt(w), to_pt(cb.h))
             color: skin.accent
             font: ui.Font.sized(to_pt(options.body), skin.faces.regular)
         })
         let _ = v.paint_rect(ui.PaintRect {
-            at: ui.Rect.new(to_pt(cb.x), to_pt(cb.y) + to_pt(cb.h) - 2.0, to_pt(w), 1.0)
+            at: ui.Rect.new(to_pt(cb.x), yp(cb.y, oy) + to_pt(cb.h) - 2.0, to_pt(w), 1.0)
             fill: skin.accent
+        })
+    }
+    // Search / replace bar overlay.
+    if st.search_open {
+        let bar_h: f32 = 30.0
+        let bar_w: f32 = to_pt(st.width)
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(0.0, 0.0, bar_w, bar_h)
+            fill: skin.code_bg
+            radius: 4.0
+        })
+        let label: str = if st.search_replace_mode {
+            "Replace: ${st.search_query}  ->  ${st.replace_query}   (Tab: find, Enter: replace, Esc: close)"
+        } else {
+            "Find: ${st.search_query}   (Tab: replace, Enter: next, Esc: close)"
+        }
+        let _ = v.paint_text(label, ui.PaintText {
+            at: ui.Rect.new(6.0, 5.0, if bar_w > 12.0 { bar_w - 12.0 } else { 1.0 }, 20.0)
+            color: skin.text
+            font: ui.Font.sized(12.0, skin.faces.regular)
         })
     }
 }
@@ -564,7 +757,7 @@ priv fn utf16_units_upto(text: str, upto: u64) -> u32 {
 pub fn State.ime_cursor(st: State, origin_x: f32, origin_y: f32) -> ui.ImeCursor {
     let cb = st.caret_box()
     let unit = utf16_units_upto(st.editor.preedit, st.editor.preedit_caret)
-    ui.ImeCursor.at(ui.Rect.new(origin_x + to_pt(cb.x), origin_y + to_pt(cb.y), 1.5, to_pt(cb.h)), unit, unit)
+    ui.ImeCursor.at(ui.Rect.new(origin_x + to_pt(cb.x), origin_y + to_pt(cb.y - st.scroll_top), 1.5, to_pt(cb.h)), unit, unit)
 }
 
 /// Push `ime_cursor` to the live host. Returns false when `host == 0`.
@@ -593,10 +786,74 @@ pub fn apply_editing(mut st: State, event: Event) -> bool {
     changed
 }
 
+priv fn drop_last_scalar(s: str) -> str {
+    if s.is_empty() { return "" }
+    let n = s.len() - 1u64
+    while n > 0u64 && !s.is_char_boundary(n) { n -= 1u64 }
+    s[0..n].clone()
+}
+
+priv fn search_event(mut st: State, event: Event) -> bool {
+    match event {
+        .Text { text } => {
+            let parts: Vec<str> = []
+            if st.search_replace_mode {
+                parts.push(st.replace_query.clone())
+                parts.push(text.clone())
+                st.replace_query = std.text.join(parts, "")
+            } else {
+                parts.push(st.search_query.clone())
+                parts.push(text.clone())
+                st.search_query = std.text.join(parts, "")
+                if !st.search_query.is_empty() {
+                    let _ = st.editor.find_next(st.search_query)
+                }
+            }
+            true
+        }
+        .Key { key, mods, .. } => {
+            if key is .Escape {
+                st.search_open = false
+                st.search_replace_mode = false
+                return true
+            }
+            if key is .Tab {
+                st.search_replace_mode = !st.search_replace_mode
+                return true
+            }
+            if key is .Enter {
+                if st.search_replace_mode {
+                    let _ = st.editor.replace_next(st.search_query, st.replace_query)
+                } else {
+                    let _ = st.editor.find_next(st.search_query)
+                }
+                return true
+            }
+            if key is .Backspace {
+                if st.search_replace_mode {
+                    st.replace_query = drop_last_scalar(st.replace_query)
+                } else {
+                    st.search_query = drop_last_scalar(st.search_query)
+                }
+                return true
+            }
+            false
+        }
+        .Blur => {
+            st.search_open = false
+            false
+        }
+        _ => false
+    }
+}
+
 priv fn apply_event(mut st: State, event: Event) -> bool {
+    if st.search_open {
+        return search_event(mut st, event)
+    }
     match event {
         .Down { x, y, shift, clicks } => {
-            let p = ink.hit_test_with(st.cache.layout, st.editor.doc, to_raw(x), to_raw(y), st.table)
+            let p = ink.hit_test_with(st.cache.layout, st.editor.doc, to_raw(x), to_raw(y) + st.scroll_top, st.table)
             if clicks >= 3u32 {
                 let _ = st.editor.select_block_at(p)
             } else if clicks == 2u32 {
@@ -609,7 +866,22 @@ priv fn apply_event(mut st: State, event: Event) -> bool {
         }
         .Move { x, y } => {
             if !st.dragging { return false }
-            let p = ink.hit_test_with(st.cache.layout, st.editor.doc, to_raw(x), to_raw(y), st.table)
+            let y_raw = to_raw(y)
+            if st.viewport_h > 0i64 {
+                if y_raw < 0i64 {
+                    let _ = st.scroll_by(-384i64)
+                } else if y_raw > st.viewport_h {
+                    let _ = st.scroll_by(384i64)
+                }
+            }
+            let y_clamped: i64 = if st.viewport_h > 0i64 {
+                if y_raw < 0i64 { 0i64 }
+                else if y_raw >= st.viewport_h { st.viewport_h - 1i64 }
+                else { y_raw }
+            } else {
+                y_raw
+            }
+            let p = ink.hit_test_with(st.cache.layout, st.editor.doc, to_raw(x), y_clamped + st.scroll_top, st.table)
             st.editor.set_caret(p, true)
             true
         }
@@ -617,17 +889,27 @@ priv fn apply_event(mut st: State, event: Event) -> bool {
             st.dragging = false
             false
         }
-        .Key { key, mods, .. } => apply_key_editing(mut st, key, mods),
+        .Key { key, mods, .. } => {
+            let r = apply_key_editing(mut st, key, mods)
+            if st.viewport_h > 0i64 { let _ = st.ensure_caret_visible() }
+            r
+        }
         .Text { text } => {
             st.dragging = false
             st.editor.clear_preedit()
-            st.editor.insert_text(text)
+            let r = st.editor.insert_text(text)
+            if st.viewport_h > 0i64 { let _ = st.ensure_caret_visible() }
+            r
         }
         .Composing { text, caret } => {
             st.editor.set_preedit(text, caret)
             true
         }
         .Focus => false,
+        .Wheel { dy } => {
+            if st.viewport_h <= 0i64 { return false }
+            st.scroll_by(to_raw(dy))
+        }
         .Blur => {
             st.dragging = false
             if !st.editor.preedit.is_empty() {
@@ -725,6 +1007,13 @@ priv fn apply_key_editing(mut st: State, key: ui.KeyIn, mods: ui.Mods) -> bool {
     if mods.cmd && lower != 0u32 {
         if lower == 97u32 {
             st.editor.select_all()
+            return true
+        }
+        if lower == 102u32 {
+            st.search_open = true
+            st.search_replace_mode = false
+            st.search_query = ""
+            st.replace_query = ""
             return true
         }
         if lower == 98u32 { return st.editor.toggle_mark(.Bold) }

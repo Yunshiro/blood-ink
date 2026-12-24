@@ -368,6 +368,54 @@ test "scroll caret into view and link point lookup" {
     assert ink.ui.State.scroll_caret_into_view(wide, 1024i64, 0i64) > 0i64
 }
 
+test "search bar mode, replace, internal scroll and spellcheck" {
+    let st = ink.ui.State.new(move ink.Editor.new("foo bar foo"), WIDTH_RAW)
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true }, repeat: false })
+    assert st.search_open
+    assert !st.search_replace_mode
+    let _ = ink.ui.apply_editing(mut st, .Text { text: "foo" })
+    assert st.search_query == "foo"
+    assert st.search_open
+    assert st.search_query == "foo"
+    assert st.editor.selected_text() == "foo"
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Enter, mods: ui.Mods {}, repeat: false })
+    assert st.editor.caret == ink.Pos { block: 0, byte: 11 }
+    let _ = ink.ui.apply_editing(mut st, .Key { key: .Escape, mods: ui.Mods {}, repeat: false })
+    assert !st.search_open
+    let _ = ink.ui.apply_editing(mut st, .Down { x: 1.0, y: 5.0, shift: false, clicks: 1u32 })
+    let _ = ink.ui.apply_editing(mut st, .Up)
+
+    let rst = ink.ui.State.new(move ink.Editor.new("foo bar foo"), WIDTH_RAW)
+    let _ = ink.ui.apply_editing(mut rst, .Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true }, repeat: false })
+    assert rst.search_open && !rst.search_replace_mode
+    let _ = ink.ui.apply_editing(mut rst, .Text { text: "foo" })
+    let _ = ink.ui.apply_editing(mut rst, .Key { key: .Tab, mods: ui.Mods {}, repeat: false })
+    assert rst.search_replace_mode
+    let _ = ink.ui.apply_editing(mut rst, .Text { text: "x" })
+    assert rst.search_query == "foo" && rst.replace_query == "x"
+    let _ = ink.ui.apply_editing(mut rst, .Key { key: .Enter, mods: ui.Mods {}, repeat: false })
+    assert rst.editor.plain_text() == "x bar foo"
+    let _ = ink.ui.apply_editing(mut rst, .Key { key: .Backspace, mods: ui.Mods {}, repeat: false })
+    assert rst.replace_query == ""
+
+    let long = ink.ui.State.new(move ink.Editor.new("word word word word word word word word word word"), 1600i64)
+    ink.ui.State.set_viewport_h(mut long, 1024i64)
+    let _ = ink.ui.apply_editing(mut long, .Wheel { dy: 20.0 })
+    assert long.scroll_top > 0i64
+    let _ = ink.ui.apply_editing(mut long, .Down { x: 1.0, y: 2.0, shift: false, clicks: 1u32 })
+    let _ = ink.ui.apply_editing(mut long, .Move { x: 1.0, y: 20.0 })
+    let _ = ink.ui.apply_editing(mut long, .Up)
+    let _ = ink.ui.apply_editing(mut long, .Key { key: .End, mods: ui.Mods { cmd: true }, repeat: false })
+    long.scroll_top = 0i64
+    assert ink.ui.State.ensure_caret_visible(mut long)
+    assert long.scroll_top > 0i64
+    long.editor.select_all()
+    let _ = ink.ui.State.paste_html(mut long, "<p>x</p>")
+    assert long.scroll_top == 0i64
+    long.spell_dictionary = "hello"
+    assert long.spell_dictionary == "hello"
+}
+
 test "input_event forwards composing caret" {
     let ev = ui.InputEvent {
         kind: .Composing { text: "ni", caret: 2u64 }

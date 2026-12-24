@@ -7,6 +7,7 @@ released as a plain Git repository (no central registry).
 pkg/ink/            ink            pure core: document model, edits, layout cache, measurement
 pkg/ink/markdown/   ink.markdown   Markdown <-> Document adapter
 pkg/ink/html/       ink.html       HTML <-> Document adapter
+pkg/ink/export/     ink.export     RTF and JSON exporters
 pkg/ink/ui/         ink.ui         native pkg/ui widget, input binding and IME helper
 ```
 
@@ -25,7 +26,8 @@ Working today:
 
 - Block model: paragraph, heading, quote, bullet list, numbered list, task-list items
   (`Block.checked`), nested lists (`Block.indent`, 0..15), code blocks, horizontal rules,
-  image blocks (`Block.url`) and math blocks.
+  image blocks (`Block.url`), math blocks and tables (rows/cells in block plain text,
+  `Block.table_rows` / `Block.table_from_rows`).
 - Inline marks: bold, italic, underline, strike, inline code, inline math; runs also carry
   a link target (`Run.link`). Marks can span blocks; selection and edits split runs as
   needed, and identical adjacent runs merge.
@@ -39,7 +41,16 @@ Working today:
 - Links: `Editor.set_link` / `clear_link`, `Doc.link_at`, `State.link_at`, Markdown
   `[text](url)` and HTML `<a href>`; rendered with accent color and underline.
 - Find/replace: `Doc.find_from`, `Editor.find_next`, `replace_next`, `replace_all`;
-  simple spellcheck via `Doc.misspelled_words(dictionary)`.
+  simple spellcheck via `Doc.misspelled_words(dictionary)`; UI search/replace overlay
+  (Cmd/Ctrl+F, Tab switches to replace, Enter next/replace, Esc closes) and spellcheck
+  squiggles when `State.spell_dictionary` is set.
+- Collaboration primitives: revisioned `SyncFrame`/`SyncHub`, `Editor.apply_sync`,
+  `State.apply_sync`, and block-level three-way merge `Doc.merge3` for multiple panes.
+- Exporters (`ink.export`): `ink.export.rtf(doc)` rich text with style wrappers/fields
+  and `ink.export.json(doc)` structural JSON dump.
+- Shaping/measurement: `MeasureTable` caches host-shaped exact slices (kerning/ligatures
+  from direct host measurements, up to 32 scalars per run) plus a grapheme-aware fallback for
+  combining marks, ZWJ sequences, flag pairs and variation selectors.
 - Rich clipboard: selection HTML (`State.selection_html`), `State.paste_html`, and
   internal copy/cut/paste preserving marks, links and block kinds; plain-text host
   clipboard fallback when the host clipboard does not match the copied text.
@@ -71,28 +82,27 @@ Working today:
   host palette; `ink.FontFaces` lets core measurement and painting target custom host face
   slots (`MeasureTable.with_faces`, `State.new_fonted`, `Skin.with_fonts`).
 - `ink.ui`: headless-tested editor widget with selection highlight, caret, list markers,
-  quote bars, code backgrounds, underline/strike/link decorations, preedit display, pointer
-  click/drag, double-click word and triple-click block selection, keyboard shortcuts
-  (⌘/Ctrl+A/B/I/U/C/X/V/Z/Shift+Z/Y, arrows with Shift/Option/Cmd, Home/End,
-  Backspace/Delete, Enter, Tab, Escape), `read_only` / `placeholder`,
-  `State.scroll_caret_into_view`, `State.revision`, `State.accessibility_text`, and IME
-  composition events.
+  quote bars, code/table backgrounds, underline/strike/link decorations, preedit display,
+  pointer click/drag, double-click word and triple-click block selection, keyboard
+  shortcuts (⌘/Ctrl+A/B/I/U/C/X/V/Z/Shift+Z/Y, ⌘/Ctrl+F, arrows with Shift/Option/Cmd,
+  Home/End, Backspace/Delete, Enter, Tab, Escape), `read_only` / `placeholder`,
+  internal scrolling (`State.viewport_h` / `scroll_top`, wheel and drag-edge auto-scroll,
+  `set_viewport_h`, `scroll_by`, `ensure_caret_visible`), native accessibility description
+  via `View.describe` (`State.revision`, `State.accessibility_text`), and IME events.
 
 Not implemented yet (known gaps):
 
-- Tables, multi-pane shared documents/collaboration, RTF/JSON export.
-- Image blocks are placeholders (no decoding/GPU upload); math is monospace text (no TeX
-  layout); links are stored/styled/looked up, but the host opens the URL.
-- Host measurement is still per-scalar (no kerning/ligature shaping) and the fallback only
-  approximates combining marks/ZWJ clusters; the app must call `State.new_hosted` or
+- Collaboration is a revisioned frame hub plus block-level three-way merge, not a full
+  CRDT/OT operation protocol; concurrent edits in the same block keep both sides as
+  separate blocks.
+- Image blocks remain placeholders (no decoding/GPU upload); math is monospace text (no
+  TeX layout); links are stored/styled/looked up, but the host opens the URL.
+- Host shaped slices cover runs up to 32 scalars and measure each slice directly through the host; the pure fallback
+  measurer never runs font shaping. The app must call `State.new_hosted` or
   `State.remeasure(mut state, host)` and pass the live host handle to `apply`.
-- Italic is not visually slanted in the widget (the `ui.PaintText` face has no italic slot).
-- Auto-scroll while dragging and internal scrolling are not handled by the widget
-  (use `scroll_caret_into_view` with the host's scroll container).
-- Spellcheck is a headless word-finding helper (no underlines/UI); accessibility exposes
-  plain text and revision only.
-- Markdown drops underline marks and ignores tables; HTML is a small lowercase-tag subset
-  rather than a full HTML5 parser or sanitizer.
+- Italic is not visually slanted (the `ui.PaintText` face has no italic slot).
+- Markdown drops underline marks; HTML is a small lowercase-tag subset rather than a full
+  HTML5 parser or sanitizer; tables are stored as row/cell text (no per-cell rich layout).
 
 ## Using it in a project
 
@@ -102,6 +112,7 @@ Add packages with the CLI:
 blood pkg add github:Yunshiro/blood-ink@v0.3.0 --path pkg/ink
 blood pkg add github:Yunshiro/blood-ink@v0.3.0 --path pkg/ink/markdown --name ink.markdown
 blood pkg add github:Yunshiro/blood-ink@v0.3.0 --path pkg/ink/html --name ink.html
+blood pkg add github:Yunshiro/blood-ink@v0.3.0 --path pkg/ink/export --name ink.export
 blood pkg add github:Yunshiro/blood-ink@v0.3.0 --path pkg/ink/ui --name ink.ui
 blood pkg lock
 ```
@@ -120,6 +131,7 @@ Package {
         Dep { name: "ink", source: .Git { url: "https://github.com/Yunshiro/blood-ink.git", tag: "v0.3.0", path: "pkg/ink" } }
         Dep { name: "ink.markdown", source: .Git { url: "https://github.com/Yunshiro/blood-ink.git", tag: "v0.3.0", path: "pkg/ink/markdown" } }
         Dep { name: "ink.html", source: .Git { url: "https://github.com/Yunshiro/blood-ink.git", tag: "v0.3.0", path: "pkg/ink/html" } }
+        Dep { name: "ink.export", source: .Git { url: "https://github.com/Yunshiro/blood-ink.git", tag: "v0.3.0", path: "pkg/ink/export" } }
         Dep { name: "ink.ui", source: .Git { url: "https://github.com/Yunshiro/blood-ink.git", tag: "v0.3.0", path: "pkg/ink/ui" } }
     ]
     grants: [
@@ -222,7 +234,13 @@ Requirements: Blood on `$PATH`, Clang 16+ for `pkg/ui` native builds.
 ```sh
 blood check
 blood test
-blood lint pkg/ink pkg/ink/markdown pkg/ink/ui
+blood lint pkg/ink pkg/ink/markdown pkg/ink/html pkg/ink/export pkg/ink/ui
+```
+
+Or run the unified check (in Git Bash on Windows):
+
+```sh
+sh scripts/check.sh
 ```
 
 `package.lock` pins `ui` and `ui.tokens` to the Blood release matching the compiler tag.

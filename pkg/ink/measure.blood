@@ -18,6 +18,11 @@ pub fn is_wide_scalar(cp: u32) -> bool {
         || (cp >= 0x20000u32 && cp <= 0x3FFFD)
 }
 
+/// Regional indicator scalars pair into one flag cluster.
+pub fn is_regional_indicator(cp: u32) -> bool {
+    cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32
+}
+
 /// Combining marks, variation selectors, joiners and emoji modifiers that do not
 /// advance the pen in the built-in fallback model.
 pub fn is_zero_width_scalar(cp: u32) -> bool {
@@ -106,16 +111,44 @@ priv fn metrics_key(size_raw: i64, face: u8) -> u64 {
 pub struct MeasureTable {
     widths: Map<u64, i64>
     metrics: Map<u64, ui.tokens.RichFontMetrics>
+    segments: Map<u64, i64>
     faces: FontFaces
 }
 
 pub fn MeasureTable.new() -> MeasureTable {
-    MeasureTable { widths: Map.new(), metrics: Map.new(), faces: FontFaces.default() }
+    MeasureTable { widths: Map.new(), metrics: Map.new(), segments: Map.new(), faces: FontFaces.default() }
 }
 
 /// Empty measurement table targeting custom regular/bold/mono face slots.
 pub fn MeasureTable.with_faces(faces: FontFaces) -> MeasureTable {
-    MeasureTable { widths: Map.new(), metrics: Map.new(), faces }
+    MeasureTable { widths: Map.new(), metrics: Map.new(), segments: Map.new(), faces }
+}
+
+@overflow(wrap)
+priv fn segment_key(size_raw: i64, face: u8, text: view str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let su: u64 = if size_raw < 0i64 { 0u64 } else { size_raw.to_u64() }
+    h = (h ^ su) * 1099511628211u64
+    h = (h ^ face.to_u64()) * 1099511628211u64
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+/// Cache a host-shaped width for an exact text slice (kerning, ligatures, clusters).
+pub fn MeasureTable.set_segment(mut t: MeasureTable, text: view str, style: ui.tokens.TextStyle, width_raw: i64) -> bool {
+    if text.len() == 0u64 || width_raw < 0i64 { return false }
+    if t.segments.len() >= 131072u64 { return false }
+    let key = segment_key(style.size.raw, measure_face_with(style, t.faces), text)
+    if t.segments.contains(key) { return false }
+    t.segments.insert(key, width_raw)
+    true
+}
+
+/// Number of cached shaped slices.
+pub fn MeasureTable.segment_count(t: MeasureTable) -> u64 {
+    t.segments.len()
 }
 
 pub fn MeasureTable.faces(t: MeasureTable) -> FontFaces {
@@ -151,10 +184,16 @@ pub fn MeasureTable.set_metrics(mut t: MeasureTable, size_raw: i64, face: u8, m:
 
 impl ui.tokens.RichMeasurer for MeasureTable {
     fn measure_text(t: MeasureTable, text: view str, style: ui.tokens.TextStyle) -> i64 {
+        if text.len() == 0u64 { return 0i64 }
         let size_raw = style.size.raw
         let face = measure_face_with(style, t.faces)
+        match t.segments.lookup(segment_key(size_raw, face, text)) {
+            .Some(w) => return w
+            .None => {}
+        }
         let acc: i64 = 0
         let joined = false
+        let regional_open = false
         for cp in text.chars() {
             if cp == 0x200Du32 {
                 joined = true
@@ -165,6 +204,15 @@ impl ui.tokens.RichMeasurer for MeasureTable {
                 continue
             }
             if is_zero_width_scalar(cp) { continue }
+            if is_regional_indicator(cp) {
+                if regional_open {
+                    regional_open = false
+                    continue
+                }
+                regional_open = true
+            } else {
+                regional_open = false
+            }
             let w: i64 = match t.widths.lookup(width_key(size_raw, face, cp)) {
                 .Some(found) => found
                 .None => scalar_advance(size_raw, cp)

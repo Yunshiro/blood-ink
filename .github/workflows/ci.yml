@@ -2,7 +2,15 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -15,6 +23,4 @@ jobs:
           sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Check
-        run: blood check
-      - name: Test
-        run: blood test
+        run: sh scripts/check.sh

@@ -1,0 +1,41 @@
+name: Task
+description: Feature, bug fix, or documentation task
+title: "[Task] "
+labels: []
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / background
+      description: Why is this change needed?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected outcome
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Write verifiable items.
+      placeholder: "- [ ] ..."
+    validations:
+      required: true
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: Non-goals
+      description: What is explicitly out of scope for this task?
+  - type: dropdown
+    id: risk
+    attributes:
+      label: Risk level
+      options:
+        - Low
+        - Medium
+        - High
+    validations:
+      required: true

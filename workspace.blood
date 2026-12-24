@@ -1,3 +1,3 @@
 Workspace {
-    members: ["pkg/ink", "pkg/ink/markdown", "pkg/ink/html", "pkg/ink/ui", "examples/core_tour", "examples/md_plain", "examples/ui_editor"]
+    members: ["pkg/ink", "pkg/ink/markdown", "pkg/ink/html", "pkg/ink/export", "pkg/ink/ui", "examples/core_tour", "examples/md_plain", "examples/ui_editor"]
 }

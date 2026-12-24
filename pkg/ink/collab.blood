@@ -1,0 +1,95 @@
+namespace ink
+
+// Lightweight collaboration primitives: revisioned document frames, block-level
+// three-way merge for concurrent edits from multiple panes/peers, and helpers to
+// apply frames to local editors. Full CRDT operation merging is out of scope; when
+// both sides change the same block the local pane wins and the conflict is kept
+// intact rather than lost.
+
+/// Revisioned document snapshot exchanged between panes or peers.
+pub struct SyncFrame {
+    pub rev: u64
+    pub doc: Doc
+}
+
+/// Shared hub holding the canonical document and its revision.
+pub struct SyncHub {
+    pub rev: u64
+    pub doc: Doc
+}
+
+pub fn SyncHub.new(doc: Doc) -> SyncHub {
+    SyncHub { rev: 0u64, doc: doc.clone() }
+}
+
+pub fn SyncHub.frame(h: SyncHub) -> SyncFrame {
+    SyncFrame { rev: h.rev, doc: h.doc.clone() }
+}
+
+/// Publish a pane's document; returns the new frame with an incremented revision.
+pub fn SyncHub.publish(mut h: SyncHub, doc: Doc) -> SyncFrame {
+    if doc != h.doc {
+        h.doc = doc.clone()
+        h.rev += 1u64
+    }
+    SyncFrame { rev: h.rev, doc: h.doc.clone() }
+}
+
+/// Apply a remote frame to a local editor when it is newer than `seen_rev`.
+/// Returns the new seen revision (unchanged when ignored).
+pub fn Editor.apply_sync(mut e: Editor, frame: SyncFrame, seen_rev: u64) -> u64 {
+    if frame.rev <= seen_rev { return seen_rev }
+    if e.doc != frame.doc {
+        let anchor = e.anchor
+        let caret = e.caret
+        e.doc = frame.doc.clone()
+        e.anchor = e.doc.clamp_pos(anchor)
+        e.caret = e.doc.clamp_pos(caret)
+        e.rev += 1u64
+        e.pending = Marks.none()
+        e.has_pending = false
+        e.has_goal_x = false
+    }
+    frame.rev
+}
+
+/// Block-aligned three-way merge: take the remote block when local matches base;
+/// keep the local block when remote matches base or when both changed the same block.
+pub fn Doc.merge3(base: Doc, local: Doc, remote: Doc) -> Doc {
+    if local == base { return remote.clone() }
+    if remote == base { return local.clone() }
+    if local == remote { return local.clone() }
+    let out: Vec<Block> = []
+    let max_n = if local.blocks.len() > remote.blocks.len() { local.blocks.len() } else { remote.blocks.len() }
+    for i in 0..max_n {
+        let has_base = i < base.blocks.len()
+        let has_local = i < local.blocks.len()
+        let has_remote = i < remote.blocks.len()
+        let local_changed = if has_local && has_base { local.blocks[i] != base.blocks[i] } else { has_local }
+        let remote_changed = if has_remote && has_base { remote.blocks[i] != base.blocks[i] } else { has_remote }
+        if has_local && has_remote {
+            if !local_changed && remote_changed {
+                out.push(remote.blocks[i].clone())
+            } else if !local_changed && !remote_changed {
+                out.push(local.blocks[i].clone())
+            } else if local_changed && !remote_changed {
+                out.push(local.blocks[i].clone())
+            } else if local.blocks[i] == remote.blocks[i] {
+                out.push(local.blocks[i].clone())
+            } else {
+                // Both changed differently: keep local and append remote's differing block
+                // so no input is silently dropped; the caller can surface a conflict marker.
+                out.push(local.blocks[i].clone())
+                out.push(remote.blocks[i].clone())
+            }
+        } else if has_local {
+            out.push(local.blocks[i].clone())
+        } else if has_remote {
+            out.push(remote.blocks[i].clone())
+        }
+    }
+    if out.is_empty() {
+        out.push(Block.new(.Paragraph))
+    }
+    Doc { blocks: out }
+}

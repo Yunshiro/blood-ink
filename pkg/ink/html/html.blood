@@ -200,6 +200,20 @@ pub fn serialize(doc: ink.Doc) -> str {
                 out.push(escape_html(b.text()))
                 out.push("</div>\n")
             }
+            .Table => {
+                let rows = b.table_rows()
+                out.push("<table>\n")
+                for row in rows {
+                    out.push("<tr>")
+                    for c in row {
+                        out.push("<td>")
+                        out.push(escape_html(c))
+                        out.push("</td>")
+                    }
+                    out.push("</tr>\n")
+                }
+                out.push("</table>\n")
+            }
             _ => {}
         }
         i += 1u64
@@ -277,6 +291,11 @@ priv struct Parser {
     links: Vec<str>
     in_pre: bool
     pre_text: str
+    in_table: bool
+    table_rows: Vec<Vec<str>>
+    cur_row: Vec<str>
+    in_cell: bool
+    cell_text: str
 }
 
 priv fn Parser.new() -> Parser {
@@ -292,6 +311,11 @@ priv fn Parser.new() -> Parser {
         links: []
         in_pre: false
         pre_text: ""
+        in_table: false
+        table_rows: []
+        cur_row: []
+        in_cell: false
+        cell_text: ""
     }
 }
 
@@ -426,6 +450,26 @@ priv fn Parser.open_tag(mut p: Parser, name: str, body: str) {
                 p.start(.Math, 0u8)
             }
         }
+        "table" => {
+            p.flush()
+            p.in_table = true
+            p.table_rows = []
+        }
+        "tr" => {
+            if p.in_table { p.cur_row = [] }
+        }
+        "td" => {
+            if p.in_table {
+                p.in_cell = true
+                p.cell_text = ""
+            }
+        }
+        "th" => {
+            if p.in_table {
+                p.in_cell = true
+                p.cell_text = ""
+            }
+        }
         "br" => {
             if p.in_pre { p.pre_text.push("\n") }
             else if p.open { p.runs.push(ink.Run { text: " ", marks: p.marks }) }
@@ -487,6 +531,32 @@ priv fn Parser.close_tag(mut p: Parser, name: str) {
             }
         }
         "div" => { if p.kind is .Math { p.flush() } }
+        "td" => {
+            if p.in_table && p.in_cell {
+                p.cur_row.push(p.cell_text.trim().clone())
+                p.cell_text = ""
+                p.in_cell = false
+            }
+        }
+        "th" => {
+            if p.in_table && p.in_cell {
+                p.cur_row.push(p.cell_text.trim().clone())
+                p.cell_text = ""
+                p.in_cell = false
+            }
+        }
+        "tr" => {
+            if p.in_table {
+                p.table_rows.push(std.mem.take(mut p.cur_row))
+            }
+        }
+        "table" => {
+            if p.in_table {
+                p.in_table = false
+                p.in_cell = false
+                p.blocks.push(ink.Block.table_from_rows(std.mem.take(mut p.table_rows)))
+            }
+        }
         _ => {}
     }
 }
@@ -537,7 +607,9 @@ pub fn parse(html: str) -> ink.Doc {
                 .None => html.len()
             }
             let raw = html[i..end]
-            if p.in_pre {
+            if p.in_table {
+                if p.in_cell { p.cell_text.push(decode_entities(raw)) }
+            } else if p.in_pre {
                 p.pre_text.push(decode_entities(raw))
             } else {
                 let text = decode_entities(raw)

@@ -1,0 +1,33 @@
+namespace ink.export_tests
+
+test "json export contains block and mark structure" {
+    let blocks: Vec<ink.Block> = []
+    let runs: Vec<ink.Run> = []
+    runs.push(ink.Run { text: "hi \"there\"", marks: ink.Marks { bold: true, math: true }, link: "https://x.test" })
+    blocks.push(ink.Block { kind: .Heading { level: 2 }, runs })
+    blocks.push(ink.Block { kind: .Rule, runs: [] })
+    let out = ink.export.json(ink.Doc { blocks })
+    assert out.contains("\"kind\":\"heading\"")
+    assert out.contains("\"level\":2")
+    assert out.contains("\"text\":\"hi \\\"there\\\"\"")
+    assert out.contains("\"bold\":true")
+    assert out.contains("\"math\":true")
+    assert out.contains("\"link\":\"https://x.test\"")
+    assert out.contains("\"kind\":\"rule\"")
+}
+
+test "rtf export escapes text and wraps runs" {
+    let blocks: Vec<ink.Block> = []
+    let runs: Vec<ink.Run> = []
+    runs.push(ink.Run { text: "a{b}\\c", marks: ink.Marks { bold: true }, link: "u" })
+    blocks.push(ink.Block { kind: .Paragraph, runs })
+    let ex = ink.Editor.new_doc(ink.Doc { blocks })
+    ex.set_selection(ink.Pos { block: 0, byte: 0 }, ink.Pos { block: 0, byte: 8 })
+    ex.toggle_mark(.Italic)
+    let out = ink.export.rtf(ex.doc)
+    assert out.starts_with("{\\rtf1")
+    assert out.contains("\\b ")
+    assert out.contains("a\\{b\\}\\\\c")
+    assert out.contains("HYPERLINK \"u\"")
+    assert out.ends_with("}")
+}

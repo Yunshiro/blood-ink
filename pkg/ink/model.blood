@@ -34,6 +34,7 @@ pub enum BlockKind {
     Rule
     Image
     Math
+    Table
 }
 
 /// Whether a block kind is a list item.
@@ -46,6 +47,7 @@ pub fn BlockKind.is_list(k: BlockKind) -> bool {
 
 /// A styled run of UTF-8 text. Runs are non-empty by convention.
 /// `link` is the target URL of a clickable link run, or "" when the run is not a link.
+@derive(Eq)
 pub struct Run {
     pub text: str
     pub marks: Marks
@@ -55,6 +57,7 @@ pub struct Run {
 /// A block holds inline runs; its plain text is the concatenation of run texts.
 /// `indent` is the nesting level of list and quote blocks (0 = top level).
 /// `checked` marks a task-list bullet: Some(true) done, Some(false) open.
+@derive(Eq)
 pub struct Block {
     pub kind: BlockKind
     pub runs: Vec<Run>
@@ -79,6 +82,7 @@ pub struct Selection {
 }
 
 /// An ordered list of blocks. Every document keeps at least one block.
+@derive(Eq)
 pub struct Doc {
     pub blocks: Vec<Block>
 }
@@ -185,6 +189,87 @@ pub fn Block.with_text(kind: BlockKind, text: str) -> Block {
         runs.push(Run { text: text.clone(), marks: Marks.none() })
     }
     Block { kind, runs, indent: 0u8, checked: .None }
+}
+
+/// Escape a table cell for the row/cell text representation.
+pub fn table_escape_cell(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' { out.push("\\\\"); i += 1u64; continue }
+        if c == '|' { out.push("\\|"); i += 1u64; continue }
+        if c == '\n' { out.push("\\n"); i += 1u64; continue }
+        let j = i + 1u64
+        while j < s.len() && !s.is_char_boundary(j) { j += 1u64 }
+        out.push(s[i..j])
+        i = j
+    }
+    out
+}
+
+/// Split one encoded table row into trimmed, unescaped cells.
+pub fn table_parse_cells(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cell: str = ""
+    let i: u64 = 0
+    let len = line.len()
+    while i < len {
+        let c = line.byte(i)
+        if c == '\\' && i + 1u64 < len {
+            let nxt = line.byte(i + 1u64)
+            if nxt == '|' { cell.push("|") }
+            else if nxt == 'n' { cell.push("\n") }
+            else if nxt == '\\' { cell.push("\\") }
+            else {
+                cell.push("\\")
+                i += 1u64
+                continue
+            }
+            i += 2u64
+            continue
+        }
+        if c == '|' {
+            out.push(cell.trim())
+            cell = ""
+            i += 1u64
+            continue
+        }
+        let j = i + 1u64
+        while j < len && !line.is_char_boundary(j) { j += 1u64 }
+        cell.push(line[i..j])
+        i = j
+    }
+    out.push(cell.trim())
+    out
+}
+
+/// Build a table block from rows of cell text. Pipes, backslashes and newlines
+/// inside cells are escaped in the block's flat text representation.
+pub fn Block.table_from_rows(rows: Vec<Vec<str>>) -> Block {
+    let text: str = ""
+    for r in 0..rows.len() {
+        if r > 0u64 { text.push("\n") }
+        for c in 0..rows[r].len() {
+            if c > 0u64 { text.push(" | ") }
+            text.push(table_escape_cell(rows[r][c]))
+        }
+    }
+    let runs: Vec<Run> = []
+    if !text.is_empty() {
+        runs.push(Run { text, marks: Marks.none(), link: "" })
+    }
+    Block { kind: .Table, runs }
+}
+
+/// Split a table block into rows and trimmed, unescaped cells.
+pub fn Block.table_rows(b: Block) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let text = b.text()
+    for line in text.split("\n") {
+        out.push(table_parse_cells(line))
+    }
+    out
 }
 
 /// Concatenated plain text of a block.
@@ -643,7 +728,7 @@ pub fn Doc.split_block(mut d: Doc, at: Pos) -> Pos {
     let kind = blk.kind
     d.blocks[p.block] = Block { kind, runs: left, indent: blk.indent, checked: blk.checked, url: blk.url.clone() }
     let right_kind: BlockKind = match kind {
-        .Heading { .. } | .Quote | .Rule | .Image | .Math => .Paragraph
+        .Heading { .. } | .Quote | .Rule | .Image | .Math | .Table => .Paragraph
         .Bullet => .Bullet
         .Numbered => .Numbered
         .Code => .Code

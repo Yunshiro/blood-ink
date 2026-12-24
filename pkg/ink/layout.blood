@@ -85,6 +85,7 @@ impl ui.tokens.RichMeasurer for ScalarMeasurer {
         let sz: i64 = style.size.raw
         let acc: i64 = 0
         let joined = false
+        let regional_open = false
         for c in text.chars() {
             if c == 0x200Du32 {
                 joined = true
@@ -95,6 +96,15 @@ impl ui.tokens.RichMeasurer for ScalarMeasurer {
                 continue
             }
             if is_zero_width_scalar(c) { continue }
+            if is_regional_indicator(c) {
+                if regional_open {
+                    regional_open = false
+                    continue
+                }
+                regional_open = true
+            } else {
+                regional_open = false
+            }
             acc = std.i64.saturating_add(acc, scalar_advance(sz, c))
         }
         acc
@@ -188,6 +198,7 @@ priv fn block_hash(kind: BlockKind, indent: u8, checked: Option<bool>, runs: Vec
         .Rule => 7u64
         .Image => 8u64
         .Math => 9u64
+        .Table => 10u64
     }
     h = hash_mix(h, tag)
     h = hash_mix(h, indent.to_u64())

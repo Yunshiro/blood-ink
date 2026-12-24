@@ -1,0 +1,233 @@
+namespace ink.export
+
+// Lightweight RTF and JSON exports for `ink.Doc`. These are serializers, not
+// full format parsers: RTF is rich text with style wrappers and fields for links;
+// JSON is a plain structural dump for storage or web bridges.
+
+priv fn json_escape(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let len = s.len()
+    while i < len {
+        let j = i + 1u64
+        while j < len && !s.is_char_boundary(j) { j += 1u64 }
+        let c = s.byte(i)
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c < 32u8 { out.push(" ") }
+        else { out.push(s[i..j]) }
+        i = j
+    }
+    out
+}
+
+priv fn kind_name(k: ink.BlockKind) -> str {
+    match k {
+        .Paragraph => "paragraph"
+        .Heading { .. } => "heading"
+        .Quote => "quote"
+        .Bullet => "bullet"
+        .Numbered => "numbered"
+        .Code => "code"
+        .Rule => "rule"
+        .Image => "image"
+        .Math => "math"
+        .Table => "table"
+    }
+}
+
+priv fn heading_level(k: ink.BlockKind) -> u8 {
+    match k {
+        .Heading { level } => level
+        _ => 0u8
+    }
+}
+
+/// Structural JSON export of a document.
+pub fn json(doc: ink.Doc) -> str {
+    let out: str = "{\"blocks\":["
+    for bi in 0..doc.blocks.len() {
+        if bi > 0u64 { out.push(",") }
+        let b = doc.blocks[bi]
+        out.push("{\"kind\":\"")
+        out.push(kind_name(b.kind))
+        out.push("\",\"level\":")
+        std.text.push_u64(mut out, heading_level(b.kind).to_u64())
+        out.push(",\"indent\":")
+        std.text.push_u64(mut out, b.indent.to_u64())
+        out.push(",\"checked\":")
+        match b.checked {
+            .Some(true) => out.push("true")
+            .Some(false) => out.push("false")
+            .None => out.push("null")
+        }
+        out.push(",\"url\":\"")
+        out.push(json_escape(b.url))
+        out.push("\",\"runs\":[")
+        for ri in 0..b.runs.len() {
+            if ri > 0u64 { out.push(",") }
+            let r = b.runs[ri]
+            out.push("{\"text\":\"")
+            out.push(json_escape(r.text))
+            out.push("\",\"bold\":")
+            out.push(if r.marks.bold { "true" } else { "false" })
+            out.push(",\"italic\":")
+            out.push(if r.marks.italic { "true" } else { "false" })
+            out.push(",\"underline\":")
+            out.push(if r.marks.underline { "true" } else { "false" })
+            out.push(",\"strike\":")
+            out.push(if r.marks.strike { "true" } else { "false" })
+            out.push(",\"code\":")
+            out.push(if r.marks.code { "true" } else { "false" })
+            out.push(",\"math\":")
+            out.push(if r.marks.math { "true" } else { "false" })
+            out.push(",\"link\":\"")
+            out.push(json_escape(r.link))
+            out.push("\"}")
+        }
+        out.push("]}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn rtf_escape(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let len = s.len()
+    while i < len {
+        let c = s.byte(i)
+        if c == '\\' { out.push("\\\\"); i += 1u64; continue }
+        if c == '{' { out.push("\\{"); i += 1u64; continue }
+        if c == '}' { out.push("\\}"); i += 1u64; continue }
+        if c == '\n' { out.push("\\line "); i += 1u64; continue }
+        if c == '\r' { i += 1u64; continue }
+        if c < 128u8 {
+            let j = i + 1u64
+            while j < len && !s.is_char_boundary(j) { j += 1u64 }
+            out.push(s[i..j])
+            i = j
+            continue
+        }
+        let d = std.text.decode_char_bounded(s, i, len)
+        if d.len == 0u64 { break }
+        if d.c <= 0xFFFFu32 {
+            let v: i64 = d.c.to_i64()
+            let signed: i64 = if v >= 32768i64 { v - 65536i64 } else { v }
+            out.push("\\u")
+            std.text.push_i64(mut out, signed)
+            out.push("?")
+        } else {
+            // RTF `\uN` is a signed 16-bit code unit: encode astral scalars as a
+            // UTF-16 surrogate pair.
+            let scalar = d.c - 0x10000u32
+            let hi = 0xD800u32 + (scalar >> 10u32)
+            let lo = 0xDC00u32 + (scalar & 0x3FFu32)
+            let hi_s: i64 = hi.to_i64() - 65536i64
+            let lo_s: i64 = lo.to_i64() - 65536i64
+            out.push("\\u")
+            std.text.push_i64(mut out, hi_s)
+            out.push("?\\u")
+            std.text.push_i64(mut out, lo_s)
+            out.push("?")
+        }
+        i += d.len
+    }
+    out
+}
+
+priv fn rtf_runs(runs: Vec<ink.Run>) -> str {
+    let out: str = ""
+    for r in runs {
+        if r.text.is_empty() { continue }
+        let linked = !r.link.is_empty()
+        if linked {
+            out.push("{\\field{\\*\\fldinst HYPERLINK \"")
+            out.push(rtf_escape(r.link))
+            out.push("\"}{\\fldrslt ")
+        }
+        let mono = r.marks.code || r.marks.math
+        if mono { out.push("{\\f1 ") }
+        if r.marks.bold { out.push("\\b ") }
+        if r.marks.italic { out.push("\\i ") }
+        if r.marks.underline { out.push("\\ul ") }
+        if r.marks.strike { out.push("\\strike ") }
+        out.push(rtf_escape(r.text))
+        if r.marks.strike { out.push("\\strike0 ") }
+        if r.marks.underline { out.push("\\ulnone ") }
+        if r.marks.italic { out.push("\\i0 ") }
+        if r.marks.bold { out.push("\\b0 ") }
+        if mono { out.push("}") }
+        if linked { out.push("}}") }
+    }
+    out
+}
+
+/// Rich Text Format export of a document.
+pub fn rtf(doc: ink.Doc) -> str {
+    let out: str = "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Helvetica;}{\\f1 Courier New;}}\n"
+    for b in doc.blocks {
+        let text = rtf_runs(b.runs)
+        match b.kind {
+            .Heading { level } => {
+                let fs: u64 = if level <= 1u8 { 36u64 } else if level == 2u8 { 32u64 } else if level == 3u8 { 28u64 } else { 24u64 }
+                out.push("\\pard\\b\\fs")
+                std.text.push_u64(mut out, fs)
+                out.push(" ")
+                out.push(text)
+                out.push("\\b0\\fs20\\par\n")
+            }
+            .Quote => {
+                out.push("\\pard\\li720\\i ")
+                out.push(text)
+                out.push("\\i0\\par\n")
+            }
+            .Bullet => {
+                out.push("\\pard\\li360 ")
+                out.push(if b.checked is .Some(true) { "[x] " } else if b.checked is .Some(false) { "[ ] " } else { "\\bullet " })
+                out.push(text)
+                out.push("\\par\n")
+            }
+            .Numbered => {
+                out.push("\\pard\\li360 ")
+                out.push("1. ")
+                out.push(text)
+                out.push("\\par\n")
+            }
+            .Code | .Math => {
+                out.push("\\pard\\f1\\fs17 ")
+                out.push(rtf_escape(b.text()))
+                out.push("\\f0\\fs20\\par\n")
+            }
+            .Rule => { out.push("\\pard\\brdrb\\brdrs\\brdrw10\\par\n") }
+            .Image => {
+                out.push("\\pard [Image: ")
+                out.push(rtf_escape(b.text()))
+                out.push("]\\par\n")
+            }
+            .Table => {
+                let rows = b.table_rows()
+                for row in rows {
+                    out.push("\\pard\\trowd\\cellx2000\\cellx4000 ")
+                    for ci in 0..row.len() {
+                        if ci > 0u64 { out.push("\\cell ") }
+                        out.push(rtf_escape(row[ci]))
+                    }
+                    out.push("\\cell\\row\n")
+                }
+            }
+            .Paragraph => {
+                out.push("\\pard ")
+                out.push(text)
+                out.push("\\par\n")
+            }
+        }
+    }
+    out.push("}")
+    out
+}
+
+

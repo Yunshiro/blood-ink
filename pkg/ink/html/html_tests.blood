@@ -13,6 +13,7 @@ priv fn shape(d: ink.Doc) -> str {
             .Rule => "hr"
             .Image => "img"
             .Math => "math"
+            .Table => "table"
         }
         out.push("${tag}${b.indent}:${b.text()};")
     }
@@ -88,6 +89,17 @@ test "links, math, rules and images parse and serialize" {
     assert out.contains("<img src=\"img.png\" alt=\"alt\">")
     assert out.contains("<div class=\"math\">x^2</div>")
     assert ink.html.serialize(ink.html.parse(out)) == out
+}
+
+test "tables parse and serialize in html" {
+    let html = "<table>\n<tr><td>A</td><td>B</td></tr>\n<tr><td>1</td><td>2</td></tr>\n</table>"
+    let d = ink.html.parse(html)
+    assert d.blocks.len() == 1
+    assert d.blocks[0u64].kind == .Table
+    let rows = d.blocks[0u64].table_rows()
+    assert rows.len() == 2
+    assert rows[0u64][0u64] == "A" && rows[1u64][1u64] == "2"
+    assert ink.html.serialize(d) == html
 }
 
 test "serialize marks escapes text" {
